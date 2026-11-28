@@ -1,6 +1,7 @@
 import { dbChoiceHeader, type DbBackendInfo } from "./dbBackend";
 import { groundTruthQuery, readGroundTruthSource } from "./groundTruthSource";
 import { readSession, type Session } from "./session";
+import { setCalibration, type Calibration } from "./confidenceLevel";
 
 export type OcrRunStatus =
   | "QUEUED"
@@ -21,6 +22,8 @@ export type FolderSummary = {
   run_id?: string | null;
   batch_id?: string | null;
   ground_truth_available?: boolean;
+  /** A QA Ground Truth file loaded in Manual Review covers this chart (qa_ground_truth). */
+  qa_ground_truth_available?: boolean;
   /** Marked Reviewed in History: the chart's ground truth is frozen. */
   reviewed?: boolean;
   reviewed_by?: string | null;
@@ -61,6 +64,15 @@ export type FolderListParams = {
   truth?: string[];
   /** Only charts last run at or after this ISO date-time (with its offset). */
   run_after?: string | null;
+  /** Page count, inclusive (2026-11-25, user). */
+  pages_min?: number | null;
+  pages_max?: number | null;
+  /** Chart confidence levels (High / Medium / Low / "(Blank)") and shown % range. */
+  confidence?: string[];
+  confidence_min?: number | null;
+  confidence_max?: number | null;
+  /** QA Ground Truth: Yes / No (2026-11-25, the testing user's column). */
+  qa?: string[];
   sort?: "filename" | "pages" | "updated";
   sort_dir?: "asc" | "desc";
 };
@@ -178,11 +190,21 @@ export type ImagingPageResult = {
   mirrored: boolean | null;
   /** Stage 1's measured values' confidences: orientation, mirrored, tilt, visibility, handwritten_area. */
   measuredConfidences?: Record<string, number> | null;
+  /** The page classifier's model / keyword agreement tier, A (both #1) to E (2026-11-24). */
+  classificationTier?: string | null;
   /** The subtype's own confidence (the deepest named level), apart from the page type's. */
   subtypeConfidence?: number | null;
   pageQualityTag?: string | null;
   /** The OCR match rate the routing ended on, 0-1 (2026-11-19, user). */
   ocrMatchRate?: number | null;
+  /** Readability (2026-11-28, user; was Visibility): is_readable, and why not. */
+  isReadable?: boolean | null;
+  /** Readability v2 (2026-11-28): the rule (R0 = blank page, Not Applicable), score, confidence, review. */
+  readabilityRule?: string | null;
+  readabilityScore?: number | null;
+  readabilityConfidence?: number | null;
+  readabilityReview?: boolean | null;
+  readabilityWhy?: string | null;
   pageQualityConfidence: number | null;
   /** Encounter classification — logic TBD; UI shows Yet to Process when absent. */
   encounterType?: string | null;
@@ -703,6 +725,12 @@ export function listFolders(params?: FolderListParams): Promise<FolderListRespon
   for (const s of params?.reviewed ?? []) sp.append("reviewed", s);
   for (const s of params?.truth ?? []) sp.append("truth", s);
   if (params?.run_after) sp.set("run_after", params.run_after);
+  if (params?.pages_min != null) sp.set("pages_min", String(params.pages_min));
+  if (params?.pages_max != null) sp.set("pages_max", String(params.pages_max));
+  for (const s of params?.confidence ?? []) sp.append("confidence", s);
+  if (params?.confidence_min != null) sp.set("confidence_min", String(params.confidence_min));
+  if (params?.confidence_max != null) sp.set("confidence_max", String(params.confidence_max));
+  for (const s of params?.qa ?? []) sp.append("qa", s);
   if (params?.sort) sp.set("sort", params.sort);
   if (params?.sort_dir) sp.set("sort_dir", params.sort_dir);
   const qs = sp.toString();
@@ -716,6 +744,27 @@ export function getFolder(folderId: string): Promise<FolderDetail> {
 export function getFolderOcr(folderId: string, kind: OcrKind): Promise<OcrTextResponse> {
   const params = new URLSearchParams({ kind });
   return api(`/api/folders/${encodeURIComponent(folderId)}/ocr?${params}`);
+}
+
+/** The chart's QA ground truth by page number (qa_ground_truth), for the testing user's QA
+ * Ground Truth column (2026-11-25). */
+export function getFolderQaGroundTruth(
+  folderId: string,
+): Promise<{ pages: Record<string, Record<string, string | null>> }> {
+  return api(`/api/folders/${encodeURIComponent(folderId)}/qa-ground-truth`);
+}
+
+/** The testing user's QA values for one page, entered in the chart view (2026-11-25): only the
+ * qa_ground_truth columns given are set; "" clears one. Returns the page as saved. */
+export function saveQaGroundTruth(
+  folderId: string,
+  pageNumber: number,
+  values: Record<string, string>,
+): Promise<{ page: Record<string, string | null> }> {
+  return api(`/api/folders/${encodeURIComponent(folderId)}/qa-ground-truth/${pageNumber}`, {
+    method: "PUT",
+    body: JSON.stringify({ values }),
+  });
 }
 
 export function getFolderImaging(folderId: string): Promise<ImagingDocumentResponse> {
@@ -788,10 +837,19 @@ export type AccuracyChartPayload = {
 };
 
 /** ``fresh`` skips the backend's minute-long reuse of the report (Refresh). */
+/** Every chart's QA ground truth by page (2026-11-25): the testing user's QA accuracy. */
+export function getAllQaGroundTruth(): Promise<{ charts: Record<string, Record<string, Record<string, string | null>>> }> {
+  return api("/api/qa-ground-truth");
+}
+
 export function getAccuracyReport(fresh = false): Promise<{ charts: AccuracyChartPayload[] }> {
   const query = groundTruthQuery();
   const refresh = fresh ? `${query ? "&" : "?"}refresh=true` : "";
-  return api<{ charts: AccuracyChartPayload[] }>(`/api/accuracy${query}${refresh}`).then((report) => ({
+  return api<{ charts: AccuracyChartPayload[]; calibration?: Calibration }>(`/api/accuracy${query}${refresh}`).then((report) => {
+    // 2026-11-24: the Page Type / Codability curves, set before any chart is scored.
+    setCalibration(report.calibration);
+    return report;
+  }).then((report) => ({
     ...report,
     charts: report.charts.map((chart) =>
       chart.document ? { ...chart, document: withDuplicateValues(chart.document) } : chart,
@@ -799,6 +857,24 @@ export function getAccuracyReport(fresh = false): Promise<{ charts: AccuracyChar
   }));
 }
 
+
+/** The Page Type / Codability confidence curves (confidenceLevel.ts), loaded once at start. */
+export function loadCalibration(): Promise<void> {
+  return api<{ features: Calibration }>("/api/accuracy/calibration")
+    .then((body) => setCalibration(body.features))
+    .catch(() => undefined);
+}
+
+/** An admin stores fitted curves; an empty knots list clears a feature (raw values again). */
+export function saveCalibration(features: Record<string, { knots: number[][]; pages: number }>): Promise<Calibration> {
+  return api<{ features: Calibration }>("/api/accuracy/calibration", {
+    method: "PUT",
+    body: JSON.stringify({ features }),
+  }).then((body) => {
+    setCalibration(body.features);
+    return body.features;
+  });
+}
 
 /** Fired on window after a ground-truth save succeeds (detail: the folder id), so the
  * "Last Updated By" banner reloads. */
@@ -972,6 +1048,8 @@ export type ManualReviewRow = {
   partial?: string[];
   status: ManualReviewStatus;
   reason: string;
+  /** The pipeline value's confidence per field, whole percent (2026-11-25); absent: none. */
+  confidences?: Record<string, number>;
 };
 
 export type ManualReviewResult = {
@@ -1121,7 +1199,9 @@ export type ManualReviewEvent =
       reportId: string;
       comparisons: Partial<Record<ManualReviewComparisonKey, Omit<ManualReviewDone, "reportId">>>;
     }
-  | { type: "error"; pdfId: string; detail: string };
+  | { type: "error"; pdfId: string; detail: string }
+  /** 2026-11-25 (user): a chart that could not be compared; the others go on. */
+  | { type: "skipped"; pdfId: string; detail: string };
 
 /** The comparison one chart at a time (NDJSON), handed to ``onEvent`` as each
  * line arrives. Input errors reject before any event. */

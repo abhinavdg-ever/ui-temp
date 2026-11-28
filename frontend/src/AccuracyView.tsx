@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { formatIstPlain } from "./istTime";
 import { createPortal } from "react-dom";
 import {
@@ -17,8 +17,11 @@ import {
   Search,
   X,
 } from "lucide-react";
-import { CONFIDENCE_FIELDS, band, chartScore, levelLabel, type Level } from "./confidenceLevel";
-import { downloadXlsx, formatBatchLabel, formatRunLabel, getAccuracyReport } from "./api";
+import { CALIBRATED_FEATURES, STRICT_FEATURES, bandFor, chartScore, currentCalibration, fitKnots, levelLabel, type Level } from "./confidenceLevel";
+import { downloadXlsx, formatBatchLabel, formatRunLabel, getAccuracyReport, getAllQaGroundTruth, saveCalibration } from "./api";
+import { accuracyTruth, isQaUser, setAccuracyTruth, type AccuracyTruth } from "./qaColumn";
+import { qaGroundTruth } from "./ImagingPanel";
+import { isScoringAdmin } from "./clientView";
 import { saveAccuracyOrder } from "./chartSequence";
 import { useScrollRestore, useViewState } from "./viewState";
 import {
@@ -29,6 +32,14 @@ import {
   MetaFilterBar,
   TopCheckFilter,
   metaFilterCount,
+  ConfidenceFilterForm,
+  NumberRangeForm,
+  confidenceFilterOn,
+  inNumberRange,
+  passesConfidence,
+  rangeOn,
+  type ConfidenceFilter,
+  type NumberRange,
   type MetaFilterKey,
   type MetaFilters,
 } from "./columnFilter";
@@ -209,6 +220,34 @@ function CopyButton({ label, text }: { label: string; text: () => string }) {
     >
       {state === "done" ? <Check size={12} aria-hidden="true" /> : <Copy size={12} aria-hidden="true" />}
     </button>
+  );
+}
+
+/** A rendered table as tab-separated text for Excel: the heading, then every row's cells. */
+function domTableTsv(table: HTMLTableElement | null | undefined, heading: string): string {
+  if (!table) return "";
+  const cell = (el: Element) => (el as HTMLElement).innerText.replace(/[\t\n\r]+/g, " ").trim();
+  const lines = heading ? [heading] : [];
+  for (const row of Array.from(table.rows)) lines.push(Array.from(row.cells).map(cell).join("\t"));
+  return lines.join("\n");
+}
+
+/** 2026-11-25 (user): copy the table of the section it sits in (Confidence Analysis). */
+function CopySectionTable({ label = "Copy table" }: { label?: string }) {
+  const ref = useRef<HTMLSpanElement>(null);
+  return (
+    <span ref={ref} className="confidence-copy">
+      <CopyButton
+        label={label}
+        text={() => {
+          const section = ref.current?.closest("section");
+          const heading = (section?.querySelector("h3, h4") as HTMLElement | null)?.innerText.trim() ?? "";
+          const group = (section?.closest(".confidence-group")?.querySelector(".confidence-group-title") as HTMLElement | null)
+            ?.innerText.trim();
+          return domTableTsv(section?.querySelector("table"), group ? `${group} · ${heading}` : heading);
+        }}
+      />
+    </span>
   );
 }
 
@@ -983,7 +1022,6 @@ function OverallDonut({ tally }: { tally: Tally }) {
 }
 
 const CONF_LEVELS: Level[] = ["high", "medium", "low"];
-const CONF_TONE: Record<Level, string> = { high: ">80%", medium: "50-80%", low: "<50%" };
 /** Each accuracy metric's confidence feature (confidenceLevel.ts CONFIDENCE_FIELDS). */
 const METRIC_FEATURE: Record<MetricId, string> = {
   member: "member", dos: "dos", blankJunk: "blank_junk", pageType: "page_type",
@@ -1005,6 +1043,32 @@ function scorePct(score: LevelScore): string {
  * pages, how confidence is spread (overall and per metric), the cross tab of page confidence
  * against the page's overall match, and each metric's accuracy at each of its confidence levels
  * -- High should be the most accurate. */
+/** The Codability tab's i (2026-11-25, user; was the Agreement tab): Page Type and Codability
+ * accuracy per model / keyword agreement tier. */
+function agreementInfo(agreement: Map<string, { pageType: LevelScore; codable: LevelScore; conf: number; confN: number }>): InfoSection[] {
+  return [{
+    title: "Accuracy by model and keyword agreement",
+    lines: [
+      "A: the model's and the keywords' first choice are both the page type.",
+      "B: model first, keywords 2nd-3rd. C: model first only.",
+      "D: model 2nd-3rd, or same family. E: they disagree on the family.",
+      "Accuracy should fall from A to E.",
+    ],
+    tables: [{
+      caption: "Agreement",
+      head: ["Tier", "Pages", "Page Type Accuracy", "Codability Accuracy", "Avg Page Type Confidence"],
+      rows: AGREEMENT_TIERS.map((t) => {
+        const e = agreement.get(t)!;
+        return [t, e.pageType.pages.toLocaleString(), scorePct(e.pageType), scorePct(e.codable),
+                e.confN ? `${Math.round((100 * e.conf) / e.confN)}%` : "—"];
+      }),
+    }],
+  }];
+}
+
+/** The page classifier's model / keyword agreement tiers, best first (2026-11-24). */
+const AGREEMENT_TIERS = ["A", "B", "C", "D", "E"] as const;
+
 /** Confidence bands, top first: [label, lowest value] (2026-11-22, user): steps of 5 above 70%,
  * of 10 from 30% to 70%, one band under 30%. */
 const BANDS: [string, number][] = [
@@ -1013,10 +1077,79 @@ const BANDS: [string, number][] = [
   ["<30%", 0],
 ];
 
-/** The band a confidence falls in (index into BANDS). */
-function bandIndex(value: number): number {
-  const i = BANDS.findIndex(([, lo]) => value >= lo);
-  return i < 0 ? BANDS.length - 1 : i;
+/** 2026-11-23 (user): Orientation -- 1-point bands from 95. */
+const STRICT_BANDS: [string, number][] = [
+  ...[99, 98, 97, 96, 95].map((lo) => [`${lo}-${lo + 1}%`, lo / 100] as [string, number]),
+  ...BANDS.slice(1),
+];
+
+/** 2026-11-24 (user): Blank / Junk and Provider Signature -- 99-100% (High), 95-99% as one band. */
+const TOP_BANDS: [string, number][] = [["99-100%", 0.99], ["95-99%", 0.95], ...BANDS.slice(1)];
+const TOP_FEATURES = new Set(["blank_junk", "provider"]);
+
+/** The band a confidence falls in (index into ``bands``, BANDS by default). */
+function bandIndex(value: number, bands: [string, number][] = BANDS): number {
+  const i = bands.findIndex(([, lo]) => value >= lo);
+  return i < 0 ? bands.length - 1 : i;
+}
+
+/** A metric's bands and the level of a band's lower edge (its row colour). */
+function metricBands(id: MetricId): [string, number][] {
+  const feature = METRIC_FEATURE[id];
+  return TOP_FEATURES.has(feature) ? TOP_BANDS : STRICT_FEATURES.has(feature) ? STRICT_BANDS : BANDS;
+}
+
+/** 2026-11-24 (user): fit Page Type / Codability's confidence curves on these pages' raw
+ * confidences and verdicts (yes 1, partial 0.5, no 0). feature -> {knots, pages}; a feature with
+ * under 30 scored pages is left out. */
+function fitCalibration(rows: ChartAccuracy[]): Record<string, { knots: number[][]; pages: number }> {
+  const out: Record<string, { knots: number[][]; pages: number }> = {};
+  for (const feature of CALIBRATED_FEATURES) {
+    const metric = (Object.keys(METRIC_FEATURE) as MetricId[]).find((id) => METRIC_FEATURE[id] === feature);
+    if (!metric) continue;
+    const points: [number, number][] = [];
+    for (const row of rows) {
+      for (const page of row.pages) {
+        const verdict = page.scores[metric];
+        const raw = page.rawFeatures?.[feature];
+        if (raw == null || (verdict !== "yes" && verdict !== "maybe" && verdict !== "no")) continue;
+        points.push([raw, verdict === "yes" ? 1 : verdict === "maybe" ? 0.5 : 0]);
+      }
+    }
+    const knots = fitKnots(points);
+    if (knots) out[feature] = { knots, pages: points.length };
+  }
+  return out;
+}
+
+/** The pages the Accuracy view lists now (every filter and the search), for the profile menu's
+ * Calibrate (2026-11-25, user: moved off the Confidence Analysis into the menu). */
+let calibrationRows: ChartAccuracy[] = [];
+
+export function calibrationStatus(): string {
+  const on = CALIBRATED_FEATURES.filter((f) => currentCalibration()[f]);
+  return on.length ? on.map((f) => (f === "page_type" ? "Page Type" : "Codability")).join(", ") : "off (raw confidence)";
+}
+
+export function isCalibrated(): boolean {
+  return CALIBRATED_FEATURES.some((f) => currentCalibration()[f]);
+}
+
+/** Fit (or, ``clear``, remove) the Page Type / Codability curves on the listed pages and save
+ * them; the page reloads on success. Resolves to an error message, or null. */
+export async function runCalibration(clear: boolean): Promise<string | null> {
+  if (!isScoringAdmin()) return "Admins only.";
+  const features = clear
+    ? Object.fromEntries(CALIBRATED_FEATURES.map((f) => [f, { knots: [], pages: 0 }]))
+    : fitCalibration(calibrationRows);
+  if (!Object.keys(features).length) return "Not enough scored pages (30+ per metric) to calibrate.";
+  try {
+    await saveCalibration(features);
+    window.location.reload();
+    return null;
+  } catch (err: unknown) {
+    return `Could not save: ${err instanceof Error ? err.message : String(err)}`;
+  }
 }
 
 function ConfidenceMetrics({ rows }: { rows: ChartAccuracy[] }) {
@@ -1035,19 +1168,71 @@ function ConfidenceMetrics({ rows }: { rows: ChartAccuracy[] }) {
   const data = useMemo(() => {
     if (!open) return null;
     const pageLevels: Record<Level, number> = { high: 0, medium: 0, low: 0 };
+    const scored: { level: Level; critical: boolean }[] = [];
+    // 2026-11-23 (user): pages by their own confidence band, against Match = every metric matching.
+    const pageBands: LevelScore[] = Array.from({ length: BANDS.length }, emptyScore);
+    // 2026-11-23 (user): per metric, its accuracy on the pages of each PAGE confidence band.
+    const pageMetricBands = new Map<MetricId, LevelScore[]>();
+    for (const metric of LIVE_METRICS) pageMetricBands.set(metric.id, Array.from({ length: BANDS.length }, emptyScore));
+    // 2026-11-25 (user): the same two tables by Page Score (the average of the page's metrics).
+    const scoreBands: LevelScore[] = Array.from({ length: BANDS.length }, emptyScore);
+    // 2026-11-25 (user): per band, pages by how many streams match (0/7 .. 7/7).
+    const streamRow = () => new Array<number>(OVERALL_STREAMS + 1).fill(0);
+    const pageStreams = Array.from({ length: BANDS.length }, streamRow);
+    const scoreStreams = Array.from({ length: BANDS.length }, streamRow);
+    const scoreMetricBands = new Map<MetricId, LevelScore[]>();
+    for (const metric of LIVE_METRICS) scoreMetricBands.set(metric.id, Array.from({ length: BANDS.length }, emptyScore));
     const perFeature = new Map<string, Record<Level, number>>();
     const cross: Record<Level, LevelScore> = { high: emptyScore(), medium: emptyScore(), low: emptyScore() };
     const byMetric = new Map<MetricId, Record<Level, LevelScore>>();
     for (const metric of LIVE_METRICS) byMetric.set(metric.id, { high: emptyScore(), medium: emptyScore(), low: emptyScore() });
     // Per metric, its pages by their own confidence band (BANDS, top first).
     const deciles = new Map<MetricId, LevelScore[]>();
-    for (const metric of LIVE_METRICS) deciles.set(metric.id, Array.from({ length: BANDS.length }, emptyScore));
+    for (const metric of LIVE_METRICS) deciles.set(metric.id, Array.from({ length: metricBands(metric.id).length }, emptyScore));
+    // 2026-11-23 (user): charts by their own confidence band; Match = a page with every metric matching.
+    const chartBands = Array.from({ length: BANDS.length }, () => ({ charts: 0, pages: 0, yes: 0, streams: new Array<number>(OVERALL_STREAMS + 1).fill(0) }));
+    // 2026-11-25 (user): per metric, its accuracy on the pages of each CHART confidence band.
+    const chartMetricBands = new Map<MetricId, LevelScore[]>();
+    for (const metric of LIVE_METRICS) chartMetricBands.set(metric.id, Array.from({ length: BANDS.length }, emptyScore));
+    const chartValues: number[] = [];
     for (const row of rows) {
+      const cv = row.confidence?.value;
+      if (cv != null) {
+        chartValues.push(cv);
+        const cb = chartBands[bandIndex(cv)];
+        cb.charts += 1;
+        for (const page of row.pages) {
+          for (const metric of LIVE_METRICS) {
+            const verdict = page.scores[metric.id];
+            if (verdict != null) addVerdict(chartMetricBands.get(metric.id)![bandIndex(cv)], verdict);
+          }
+          if (!page.overall) continue;
+          cb.pages += 1;
+          if (page.overall === "yes") cb.yes += 1;
+          if (page.matches != null) cb.streams[page.matches] += 1;
+        }
+      }
       for (const page of row.pages) {
         const pc = page.confidence;
         if (pc?.level && pc.value != null) {
           pageLevels[pc.level] += 1;
+          scored.push({ level: pc.level, critical: Boolean(page.critical) });
+          if (page.overall) addVerdict(pageBands[bandIndex(pc.value)], page.overall);
+          if (page.overall && page.matches != null) pageStreams[bandIndex(pc.value)][page.matches] += 1;
+          for (const metric of LIVE_METRICS) {
+            const verdict = page.scores[metric.id];
+            if (verdict != null) addVerdict(pageMetricBands.get(metric.id)![bandIndex(pc.value)], verdict);
+          }
           addVerdict(cross[pc.level], page.overall);
+        }
+        if (pc?.score != null) {
+          const i = bandIndex(pc.score);
+          if (page.overall) addVerdict(scoreBands[i], page.overall);
+          if (page.overall && page.matches != null) scoreStreams[i][page.matches] += 1;
+          for (const metric of LIVE_METRICS) {
+            const verdict = page.scores[metric.id];
+            if (verdict != null) addVerdict(scoreMetricBands.get(metric.id)![i], verdict);
+          }
         }
         // Each metric on every page the accuracy scores it (2026-11-19, user): Blank / Junk
         // pages included, with that metric's own confidence.
@@ -1056,18 +1241,18 @@ function ConfidenceMetrics({ rows }: { rows: ChartAccuracy[] }) {
           const key = METRIC_FEATURE[metric.id];
           const value = page.features?.[key];
           if (verdict == null || value == null) continue;
-          const level = band(value);
+          const level = bandFor(key, value);
           const counts = perFeature.get(key) ?? { high: 0, medium: 0, low: 0 };
           counts[level] += 1;
           perFeature.set(key, counts);
           addVerdict(byMetric.get(metric.id)![level], verdict);
-          addVerdict(deciles.get(metric.id)![bandIndex(value)], verdict);
+          addVerdict(deciles.get(metric.id)![bandIndex(value, metricBands(metric.id))], verdict);
         }
       }
     }
     const total = pageLevels.high + pageLevels.medium + pageLevels.low;
-    // 2026-11-21 (user): NPS-like -- (High - Low) / pages; the % is (1 + score) / 2.
-    const score = chartScore(pageLevels);
+    // 2026-11-23 (user): weighted page levels (High 1, Medium 0.6, Low 0; critical pages x2), banded.
+    const score = chartScore(scored);
     // Every metric pooled, per level (each metric on each page it scores counts once).
     const pooled: Record<Level, LevelScore> = { high: emptyScore(), medium: emptyScore(), low: emptyScore() };
     for (const by of byMetric.values()) {
@@ -1075,11 +1260,27 @@ function ConfidenceMetrics({ rows }: { rows: ChartAccuracy[] }) {
         pooled[l].pages += by[l].pages; pooled[l].yes += by[l].yes; pooled[l].maybe += by[l].maybe; pooled[l].no += by[l].no;
       }
     }
-    return { pageLevels, total, level: score?.level ?? null, nps: score?.nps ?? null,
-             mean: score ? Math.round(100 * score.value) : null, perFeature, cross, byMetric, pooled, deciles };
+    // 2026-11-24 (user): Page Type and Codability accuracy per model / keyword agreement tier.
+    const agreement = new Map<string, { pageType: LevelScore; codable: LevelScore; conf: number; confN: number }>();
+    for (const t of AGREEMENT_TIERS) agreement.set(t, { pageType: emptyScore(), codable: emptyScore(), conf: 0, confN: 0 });
+    for (const row of rows) {
+      for (const page of row.pages) {
+        const entry = page.tier ? agreement.get(page.tier) : undefined;
+        if (!entry) continue;
+        addVerdict(entry.pageType, page.scores.pageType);
+        addVerdict(entry.codable, page.scores.codeable);
+        const value = page.features?.page_type;
+        if (value != null && page.scores.pageType != null) {
+          entry.conf += value;
+          entry.confN += 1;
+        }
+      }
+    }
+    const chartMean = chartValues.length ? Math.round((100 * chartValues.reduce((s, x) => s + x, 0)) / chartValues.length) : null;
+    return { pageLevels, total, level: score?.level ?? null, reason: score?.reason ?? null, pageBands, pageMetricBands, scoreBands, scoreMetricBands, pageStreams, scoreStreams, chartBands, chartMetricBands, chartMean,
+             mean: score ? Math.round(100 * score.value) : null, perFeature, cross, byMetric, pooled, deciles, agreement };
   }, [open, rows]);
 
-  const share = (n: number, total: number) => (total ? `${Math.round((100 * n) / total)}%` : "—");
   return (
     <>
       <button type="button" className="accuracy-extra-link" aria-expanded={open} onClick={() => setOpen(true)}>
@@ -1092,19 +1293,14 @@ function ConfidenceMetrics({ rows }: { rows: ChartAccuracy[] }) {
                    aria-labelledby="confidence-metrics-title" onClick={(event) => event.stopPropagation()}>
                 <div className="modal-card-header">
                   <h2 id="confidence-metrics-title">
-                    Confidence Analysis · {data.mean == null ? "—" : `${data.mean}%`}{" "}
-                    {data.nps != null ? <small title="(High pages - Low pages) / pages">score {data.nps >= 0 ? "+" : ""}{Math.round(100 * data.nps)}</small> : null}{" "}
-                    {data.level ? <span className={`chart-glance-pill level-${data.level}`}>{levelLabel(data.level)}</span> : null}
+                    Confidence Analysis · {data.chartMean == null ? "—" : `${data.chartMean}%`}
                   </h2>
                   <button type="button" className="modal-close" onClick={() => setOpen(false)} aria-label="Close">
                     <X size={16} />
                   </button>
                 </div>
                 <p className="chart-details-note">
-                  {rows.length.toLocaleString()} charts, {data.total.toLocaleString()} pages with ground truth (the filters apply).
-                  Field: High &gt;80%, Medium 50-80%, Low &lt;50%. Page: score = (High fields − Low fields) / fields, shown
-                  as (1 + score) / 2, banded like any field. Overall: score = (High pages − Low pages) / pages (−100..+100, like an
-                  NPS), shown as (1 + score) / 2: all High 100%, all Medium 50%, all Low 0% (at least 20%).
+                  Average chart confidence · {rows.length.toLocaleString()} charts · {data.total.toLocaleString()} pages
                 </p>
                 <div className="output-tabs confidence-tabs" role="tablist" aria-label="Confidence Analysis views">
                   {(["overview", ...LIVE_METRICS.map((m) => m.id)] as ("overview" | MetricId)[]).map((id) => (
@@ -1122,7 +1318,12 @@ function ConfidenceMetrics({ rows }: { rows: ChartAccuracy[] }) {
                   const all = buckets.reduce((t, b) => ({ pages: t.pages + b.pages, yes: t.yes + b.yes, maybe: t.maybe + b.maybe, no: t.no + b.no }), emptyScore());
                   return (
                     <section>
-                      <h3>{metric.label}: accuracy by confidence band</h3>
+                      <h3>
+                        {metric.label}: accuracy by confidence band
+                        {/* 2026-11-25 (user): the model / keyword agreement as an i on Codability. */}
+                        {metric.id === "codeable" ? <InfoTip text={agreementInfo(data.agreement)} /> : null}
+                        <CopySectionTable />
+                      </h3>
                       <p className="chart-details-note">
                         Pages with ground truth, grouped by this metric's own confidence. Accuracy should rise with
                         confidence. No confidence is below 20%.
@@ -1136,9 +1337,9 @@ function ConfidenceMetrics({ rows }: { rows: ChartAccuracy[] }) {
                           </tr>
                         </thead>
                         <tbody>
-                          {BANDS.map(([label, lo], i) => {
+                          {metricBands(metric.id).map(([label, lo], i) => {
                             const b = buckets[i];
-                            const level = lo >= 0.8 ? "high" : lo >= 0.5 ? "medium" : "low";
+                            const level = bandFor(METRIC_FEATURE[metric.id], lo);
                             return (
                               <tr key={label}>
                                 <td className={`level-text-${level}`}>{label}</td>
@@ -1162,100 +1363,18 @@ function ConfidenceMetrics({ rows }: { rows: ChartAccuracy[] }) {
                   );
                 })() : (
                 <>
-
-                <section>
-                  <h3>Distribution, across metrics</h3>
-                  <table className="chart-details-table">
-                    <thead>
-                      <tr><th>Pages</th>{CONF_LEVELS.map((l) => <th key={l} className={`num level-text-${l}`}>{levelLabel(l)} ({CONF_TONE[l]})</th>)}</tr>
-                    </thead>
-                    <tbody>
-                      <tr className="chart-details-total">
-                        <td>Page level</td>
-                        {CONF_LEVELS.map((l) => (
-                          <td key={l} className="num">{data.pageLevels[l].toLocaleString()} ({share(data.pageLevels[l], data.total)})</td>
-                        ))}
-                      </tr>
-                      {CONFIDENCE_FIELDS.map(([key, label]) => {
-                        const counts = data.perFeature.get(key);
-                        if (!counts) return null;
-                        const n = counts.high + counts.medium + counts.low;
-                        return (
-                          <tr key={key}>
-                            <td>{label}</td>
-                            {CONF_LEVELS.map((l) => <td key={l} className="num">{counts[l].toLocaleString()} ({share(counts[l], n)})</td>)}
-                          </tr>
-                        );
-                      })}
-                    </tbody>
-                  </table>
-                </section>
-
-                <section>
-                  <h3>Confidence × Accuracy, page level</h3>
-                  <p className="chart-details-note">Page confidence against the page's Overall (all seven metrics matching).</p>
-                  <table className="chart-details-table">
-                    <thead>
-                      <tr><th>Confidence</th><th className="num">Match</th><th className="num">No Match</th><th className="num">Total</th><th className="num">Accuracy</th></tr>
-                    </thead>
-                    <tbody>
-                      {CONF_LEVELS.map((l) => {
-                        const c = data.cross[l];
-                        return (
-                          <tr key={l}>
-                            <td className={`level-text-${l}`}>{levelLabel(l)}</td>
-                            <td className="num">{c.yes.toLocaleString()}</td>
-                            <td className="num">{(c.no + c.maybe).toLocaleString()}</td>
-                            <td className="num">{c.pages.toLocaleString()}</td>
-                            <td className="num">{c.pages ? share(c.yes, c.pages) : "—"}</td>
-                          </tr>
-                        );
-                      })}
-                      {(() => {
-                        const t = CONF_LEVELS.reduce((acc, l) => ({ yes: acc.yes + data.cross[l].yes, pages: acc.pages + data.cross[l].pages }), { yes: 0, pages: 0 });
-                        return (
-                          <tr className="chart-details-total">
-                            <td>Total</td><td className="num">{t.yes.toLocaleString()}</td>
-                            <td className="num">{(t.pages - t.yes).toLocaleString()}</td>
-                            <td className="num">{t.pages.toLocaleString()}</td><td className="num">{share(t.yes, t.pages)}</td>
-                          </tr>
-                        );
-                      })()}
-                    </tbody>
-                  </table>
-                </section>
-
-                <section>
-                  <h3>Confidence × Accuracy, across metrics</h3>
-                  <p className="chart-details-note">Across metrics: each metric's accuracy on the pages where its own confidence is High, Medium or Low (matching / scored pages in brackets), and over all its pages. All metrics: every metric pooled. Overall (page): the page's own confidence level against all seven metrics matching. High should be the most accurate.</p>
-                  <table className="chart-details-table">
-                    <thead>
-                      <tr><th>Metric</th>{CONF_LEVELS.map((l) => <th key={l} className={`num level-text-${l}`}>{levelLabel(l)}</th>)}<th className="num">All</th></tr>
-                    </thead>
-                    <tbody>
-                      {[
-                        ...LIVE_METRICS.map((metric) => ({ key: metric.id as string, label: metric.tableLabel ?? metric.label, by: data.byMetric.get(metric.id)!, total: false })),
-                        { key: "pooled", label: "All metrics", by: data.pooled, total: true },
-                        { key: "overall", label: "Overall (page)", by: data.cross, total: true },
-                      ].map(({ key, label, by, total }) => {
-                        const all = CONF_LEVELS.reduce((t, l) => ({ pages: t.pages + by[l].pages, yes: t.yes + by[l].yes, maybe: t.maybe + by[l].maybe, no: t.no + by[l].no }), emptyScore());
-                        // The page Overall is all seven matching: a Partial is not a match there.
-                        const pct = (b: LevelScore) => (key === "overall" ? (b.pages ? share(b.yes, b.pages) : "—") : scorePct(b));
-                        return (
-                          <tr key={key} className={total ? "chart-details-total" : undefined}>
-                            <td>{label}</td>
-                            {[...CONF_LEVELS.map((l) => [l, by[l]] as const), ["all", all] as const].map(([l, b]) => (
-                              <td key={l} className="num" title={`${label}, ${l === "all" ? "all" : levelLabel(l as Level)}: Match ${b.yes}${b.maybe ? ` · Partial ${b.maybe}` : ""} · No Match ${b.no}`}>
-                                {pct(b)}{" "}
-                                <small>({b.yes.toLocaleString()}/{b.pages.toLocaleString()} match)</small>
-                              </td>
-                            ))}
-                          </tr>
-                        );
-                      })}
-                    </tbody>
-                  </table>
-                </section>
+                <BandTables title="Chart Confidence"
+                  note="The chart's confidence (its pages' levels, weighted). Pages counted under their chart's band."
+                  unit="Chart"
+                  bands={data.chartBands.map((b) => ({ ...emptyScore(), pages: b.pages, yes: b.yes, no: b.pages - b.yes }))}
+                  charts={data.chartBands.map((b) => b.charts)}
+                  metricBands={data.chartMetricBands} streams={data.chartBands.map((b) => b.streams)} />
+                <BandTables title="Page Confidence (basis level)" unit="Page"
+                  note="The page's level from how many of its metrics are High / Medium / Low. Colours everywhere follow this."
+                  bands={data.pageBands} metricBands={data.pageMetricBands} streams={data.pageStreams} />
+                <BandTables title="Page Score (basis average)" unit="Page"
+                  note="The plain average of the page's metric confidences. A number only: no colour or level comes from it."
+                  bands={data.scoreBands} metricBands={data.scoreMetricBands} streams={data.scoreStreams} />
                 </>
                 )}
               </div>
@@ -1264,6 +1383,118 @@ function ConfidenceMetrics({ rows }: { rows: ChartAccuracy[] }) {
           )
         : null}
     </>
+  );
+}
+
+/** The Overview tables' Band and Charts column widths (2026-11-25, user: aligned across groups). */
+const BAND_COL = "6rem";
+const CHARTS_COL = "4.2rem";
+
+/** 0/7 .. 7/7: pages by how many of the seven streams match (2026-11-25, user). */
+const STREAM_HEADS = Array.from({ length: OVERALL_STREAMS + 1 }, (_, k) => `${k}/${OVERALL_STREAMS}`);
+
+/** One Overview group (2026-11-25, user: Chart Confidence, Page Confidence, Page Score, each
+ * clearly set apart with two tables): pages by the measure's band (Match = every metric
+ * matching), then each metric's accuracy by the same band. ``charts``: the chart group's
+ * chart counts per band. */
+function BandTables({ title, note, unit, bands, charts, metricBands, streams }: {
+  title: string; note: string; unit: "Chart" | "Page"; bands: LevelScore[]; charts?: number[];
+  metricBands: Map<MetricId, LevelScore[]>; streams: number[][];
+}) {
+  const streamTotal = streams.reduce((acc, row) => acc.map((n, k) => n + row[k]), new Array<number>(OVERALL_STREAMS + 1).fill(0));
+  const share = (n: number, total: number) => (total ? `${Math.round((100 * n) / total)}%` : "—");
+  const levelOf = (lo: number) => (lo >= 0.8 ? "high" : lo >= 0.5 ? "medium" : "low");
+  // Accuracy (6/7), 2026-11-25 (user): pages with at least 6 of the 7 streams matching, of the
+  // pages counted by streams.
+  const nearShare = (row: number[]) => share(row[OVERALL_STREAMS - 1] + row[OVERALL_STREAMS], row.reduce((sum, n) => sum + n, 0));
+  const t = bands.reduce((acc, b) => ({ pages: acc.pages + b.pages, yes: acc.yes + b.yes }), { pages: 0, yes: 0 });
+  const chartTotal = charts?.reduce((sum, n) => sum + n, 0);
+  return (
+    <div className="confidence-group">
+      <h3 className="confidence-group-title">{title}</h3>
+      <p className="chart-details-note">{note} Match = every metric on the page matches.</p>
+      <section>
+        <h4>{unit} level: accuracy by band <CopySectionTable /></h4>
+        <table className="chart-details-table confidence-band-table">
+          {/* 2026-11-25 (user): the same column widths in all three groups; without a Charts
+              column the Band column takes its width, so every later column lines up. */}
+          <colgroup>
+            <col style={{ width: charts ? BAND_COL : `calc(${BAND_COL} + ${CHARTS_COL})` }} />
+            {charts ? <col style={{ width: CHARTS_COL }} /> : null}
+            <col style={{ width: "4.8rem" }} />
+            {STREAM_HEADS.map((h) => <col key={h} style={{ width: "4rem" }} />)}
+            <col style={{ width: "4.6rem" }} /><col style={{ width: "5rem" }} />
+            <col style={{ width: "5rem" }} /><col style={{ width: "5.6rem" }} />
+          </colgroup>
+          <thead>
+            <tr><th>Band</th>{charts ? <th className="num">Charts</th> : null}<th className="num">Pages</th>
+              {STREAM_HEADS.map((h) => <th key={h} className="num">{h}</th>)}
+              <th className="num">Match</th><th className="num">No Match</th><th className="num">Accuracy</th>
+              <th className="num" title={`Pages with at least ${OVERALL_STREAMS - 1} of the ${OVERALL_STREAMS} metrics matching`}>
+                Accuracy ({OVERALL_STREAMS - 1}/{OVERALL_STREAMS})
+              </th></tr>
+          </thead>
+          <tbody>
+            {BANDS.map(([label, lo], i) => {
+              const b = bands[i];
+              return (
+                <tr key={label}>
+                  <td className={`level-text-${levelOf(lo)}`}>{label}</td>
+                  {charts ? <td className="num">{charts[i].toLocaleString()}</td> : null}
+                  <td className="num">{b.pages.toLocaleString()}</td>
+                  {streams[i].map((n, k) => <td key={k} className="num">{n.toLocaleString()}</td>)}
+                  <td className="num">{b.yes.toLocaleString()}</td>
+                  <td className="num">{(b.no + b.maybe).toLocaleString()}</td>
+                  <td className="num">{b.pages ? share(b.yes, b.pages) : "—"}</td>
+                  <td className="num">{nearShare(streams[i])}</td>
+                </tr>
+              );
+            })}
+            <tr className="chart-details-total">
+              <td>Total</td>
+              {chartTotal != null ? <td className="num">{chartTotal.toLocaleString()}</td> : null}
+              <td className="num">{t.pages.toLocaleString()}</td>
+              {streamTotal.map((n, k) => <td key={k} className="num">{n.toLocaleString()}</td>)}
+              <td className="num">{t.yes.toLocaleString()}</td>
+              <td className="num">{(t.pages - t.yes).toLocaleString()}</td><td className="num">{share(t.yes, t.pages)}</td>
+              <td className="num">{nearShare(streamTotal)}</td>
+            </tr>
+          </tbody>
+        </table>
+      </section>
+      <section>
+        <h4>Metric level: each metric's accuracy by band <CopySectionTable /></h4>
+        <table className="chart-details-table confidence-band-table">
+          <colgroup>
+            <col style={{ width: `calc(${BAND_COL} + ${CHARTS_COL})` }} />
+            {LIVE_METRICS.map((m) => <col key={m.id} />)}
+          </colgroup>
+          <thead>
+            <tr><th>Band</th>
+              {LIVE_METRICS.map((m) => <th key={m.id} className="num">{m.tableLabel ?? m.label}</th>)}
+            </tr>
+          </thead>
+          <tbody>
+            {BANDS.map(([label, lo], i) => (
+              <tr key={label}>
+                <td className={`level-text-${levelOf(lo)}`}>{label}</td>
+                {LIVE_METRICS.map((m) => {
+                  const b = metricBands.get(m.id)![i];
+                  return <td key={m.id} className="num">{b.pages ? scorePct(b) : "—"}</td>;
+                })}
+              </tr>
+            ))}
+            <tr className="chart-details-total">
+              <td>Total</td>
+              {LIVE_METRICS.map((m) => {
+                const all = metricBands.get(m.id)!.reduce((acc, b) => ({ pages: acc.pages + b.pages, yes: acc.yes + b.yes, maybe: acc.maybe + b.maybe, no: acc.no + b.no }), emptyScore());
+                return <td key={m.id} className="num">{scorePct(all)}</td>;
+              })}
+            </tr>
+          </tbody>
+        </table>
+      </section>
+    </div>
   );
 }
 
@@ -1634,7 +1865,27 @@ let lastRows: { source: string; rows: ChartAccuracy[] } | null = null;
 
 /** The cache holds rows scored one way: the ground-truth source and Final only or not. */
 function scoringKey(): string {
-  return `${readGroundTruthSource()}|${scoreFinalOnly() ? "final" : "better"}`;
+  return `${readGroundTruthSource()}|${scoreFinalOnly() ? "final" : "better"}|${accuracyTruth()}`;
+}
+
+/** 2026-11-25 (user): the testing user scores on Client or QA ground truth (this browser). */
+function TruthToggle({ value, onChange }: { value: AccuracyTruth; onChange: (next: AccuracyTruth) => void }) {
+  if (!isQaUser()) return null;
+  return (
+    <span className="accuracy-truth-toggle" role="group" aria-label="Ground truth to score against"
+          title="Client: the client's ground truth. QA: the QA ground truth (Manual Review files and the chart view's QA column); charts with no QA are left out.">
+      <span className="accuracy-truth-label">Ground Truth</span>
+      <span className="include-extracted">
+        {(["client", "qa"] as const).map((choice) => (
+          <button key={choice} type="button" aria-pressed={value === choice}
+                  className={`include-extracted-option${value === choice ? " is-active" : ""}`}
+                  onClick={() => { if (value !== choice) onChange(choice); }}>
+            {choice === "qa" ? "QA" : "Client"}
+          </button>
+        ))}
+      </span>
+    </span>
+  );
 }
 
 /** Download Page Level Accuracy (2026-11-16, user): verdicts only (the default), or with the
@@ -1728,6 +1979,12 @@ export default function AccuracyView({ onBack, onOpenChart, chartHref }: Props) 
   const [loading, setLoading] = useState(cached === null);
   const [refreshing, setRefreshing] = useState(false);
   const [reloads, setReloads] = useState(0);
+  // The testing user's Client / QA ground truth (2026-11-25); everyone else: Client.
+  const [truth, setTruth] = useState<AccuracyTruth>(accuracyTruth());
+  const changeTruth = (next: AccuracyTruth) => {
+    setAccuracyTruth(next);
+    setTruth(next);
+  };
   const [downloadOpen, setDownloadOpen] = useState(false);
   const [error, setError] = useState<string | null>(null);
   // Search, column filters, sort and page survive opening a chart and coming Back.
@@ -1744,6 +2001,9 @@ export default function AccuracyView({ onBack, onOpenChart, chartHref }: Props) 
     meta: MetaFilters;
     runs: string[];
     batches: string[];
+    /** Pages (scored pages) and Confidence column filters (2026-11-25, user). */
+    pagesRange?: NumberRange | null;
+    confidenceFilter?: ConfidenceFilter | null;
   }>("accuracy", {
     query: "", page: 1, sortKey: "run", sortDir: "desc", filters: {}, runAfter: null, meta: {}, runs: [], batches: [],
   });
@@ -1752,6 +2012,8 @@ export default function AccuracyView({ onBack, onOpenChart, chartHref }: Props) 
   const meta = useMemo(() => view.meta ?? {}, [view.meta]);
   const runs = useMemo(() => view.runs ?? [], [view.runs]);
   const batches = useMemo(() => view.batches ?? [], [view.batches]);
+  const pagesRange = view.pagesRange ?? null;
+  const confidenceFilter = view.confidenceFilter ?? null;
   // The chart-level filters (Run after, Run, Batch, Source, Measure, Retrieval).
   const rows = useMemo(
     () =>
@@ -1760,9 +2022,11 @@ export default function AccuracyView({ onBack, onOpenChart, chartHref }: Props) 
           ranAfter(row.lastUpdatedAt, runAfter) &&
           passesMeta(row, meta) &&
           (!runs.length || (row.runId != null && runs.includes(row.runId))) &&
-          (!batches.length || (row.batchId != null && batches.includes(row.batchId))),
+          (!batches.length || (row.batchId != null && batches.includes(row.batchId))) &&
+          inNumberRange(row.overall.scored, pagesRange) &&
+          passesConfidence(row.confidence, confidenceFilter),
       ),
-    [allRows, runAfter, meta, runs, batches],
+    [allRows, runAfter, meta, runs, batches, pagesRange, confidenceFilter],
   );
   const byNumber = (a: string, b: string) => a.localeCompare(b, undefined, { numeric: true });
   const runOptions = useMemo(
@@ -1827,14 +2091,20 @@ export default function AccuracyView({ onBack, onOpenChart, chartHref }: Props) 
     label,
     filter,
     runFilter = false,
+    extra,
+    extraActive = false,
   }: {
     sort: SortKey;
     label: string;
     filter?: ScoreColumn;
     runFilter?: boolean;
+    /** Another filter button after the title (Pages, Confidence). */
+    extra?: ReactNode;
+    extraActive?: boolean;
   }) {
     const rates = filter && filter !== "overall" ? ratesFor(filter) : undefined;
-    const filtered = (filter ? isActive(filters[filter]) : false) || (runFilter && Boolean(runAfter));
+    const filtered =
+      (filter ? isActive(filters[filter]) : false) || (runFilter && Boolean(runAfter)) || extraActive;
     return (
       <th
         scope="col"
@@ -1862,6 +2132,7 @@ export default function AccuracyView({ onBack, onOpenChart, chartHref }: Props) 
           {runFilter ? (
             <RunAfterColumnFilter value={runAfter} onChange={(next) => setView({ runAfter: next, page: 1 })} />
           ) : null}
+          {extra}
         </span>
       </th>
     );
@@ -1877,11 +2148,26 @@ export default function AccuracyView({ onBack, onOpenChart, chartHref }: Props) 
       try {
         // Refresh (reloads > 0) skips the backend's minute-long reuse.
         const report = await getAccuracyReport(reloads > 0);
+        // QA scoring (the testing user): each page's QA entry as its ground truth; a chart
+        // with no QA is left out, a page with none is not scored.
+        const qa = truth === "qa" ? (await getAllQaGroundTruth()).charts ?? {} : null;
         if (cancelled) return;
         const scored: ChartAccuracy[] = [];
         for (const chart of report.charts) {
           if (!chart.document) continue;
-          const row = scoreChart(chart.chartId, chart.chartName, chart.document);
+          let document = chart.document;
+          if (qa) {
+            const pagesQa = qa[chart.chartId] ?? qa[chart.chartName];
+            if (!pagesQa) continue;
+            document = {
+              ...document,
+              pages: document.pages.map((page) => {
+                const entry = pagesQa[String(page.pageNumber)];
+                return { ...page, groundTruth: entry ? qaGroundTruth(page, entry) : null };
+              }),
+            };
+          }
+          const row = scoreChart(chart.chartId, chart.chartName, document);
           row.lastUpdatedAt = chart.lastUpdatedAt ?? null;
           row.lastVerifiedAt = chart.lastVerifiedAt ?? null;
           row.runId = chart.runId ?? null;
@@ -1914,14 +2200,18 @@ export default function AccuracyView({ onBack, onOpenChart, chartHref }: Props) 
     return () => {
       cancelled = true;
     };
-  }, [reloads]);
+  }, [reloads, truth]);
 
   // "By chart": search by file / chart name and the column filters, 10 per page. The
   // donuts stay on all files.
   const filterCount = Object.keys(filters).length;
   const allFilterCount =
-    filterCount + (runAfter ? 1 : 0) + metaFilterCount(meta) + (runs.length ? 1 : 0) + (batches.length ? 1 : 0);
-  const clearAll = () => setView({ filters: {}, runAfter: null, meta: {}, runs: [], batches: [], page: 1 });
+    filterCount + (runAfter ? 1 : 0) + metaFilterCount(meta) + (runs.length ? 1 : 0) + (batches.length ? 1 : 0) +
+    (rangeOn(pagesRange) ? 1 : 0) + (confidenceFilterOn(confidenceFilter) ? 1 : 0);
+  const clearAll = () =>
+    setView({
+      filters: {}, runAfter: null, meta: {}, runs: [], batches: [], pagesRange: null, confidenceFilter: null, page: 1,
+    });
   const filtered = useMemo(() => {
     const needle = query.trim().toLowerCase();
     const matched = rows.filter(
@@ -1929,6 +2219,7 @@ export default function AccuracyView({ onBack, onOpenChart, chartHref }: Props) 
     );
     return matched.sort((a, b) => compareRows(a, b, sortKey, sortDir));
   }, [rows, query, filters, sortKey, sortDir]);
+  calibrationRows = filtered;
   // The donuts score the charts the table lists: every filter and the search apply.
   const overallByMetric = useMemo(() => {
     const out = {} as Record<MetricId, Tally>;
@@ -2091,7 +2382,8 @@ export default function AccuracyView({ onBack, onOpenChart, chartHref }: Props) 
         <CalculatingPanel />
       ) : allRows.length === 0 ? (
         <p className="accuracy-status">
-          No pages with ground truth to score from runs on or after {MIN_LAST_RUN_LABEL}.
+          No pages with {truth === "qa" ? "QA " : ""}ground truth to score from runs on or after {MIN_LAST_RUN_LABEL}.{" "}
+          <TruthToggle value={truth} onChange={changeTruth} />
         </p>
       ) : (
         <>
@@ -2099,6 +2391,7 @@ export default function AccuracyView({ onBack, onOpenChart, chartHref }: Props) 
             <div className="accuracy-metric-head">
               <h2>By metric</h2>
               <span className="accuracy-extra-links">
+                <TruthToggle value={truth} onChange={changeTruth} />
                 <ConfidenceMetrics rows={filtered} />
                 <AdditionalMetrics extra={extra} />
               </span>
@@ -2204,8 +2497,47 @@ export default function AccuracyView({ onBack, onOpenChart, chartHref }: Props) 
                 <tr>
                   {SortHeader({ sort: "name", label: "Chart" })}
                   {SortHeader({ sort: "run", label: "Last Run At", runFilter: true })}
-                  {SortHeader({ sort: "verified", label: "Confidence" })}
-                  {SortHeader({ sort: "pages", label: "Pages" })}
+                  {SortHeader({
+                    sort: "verified",
+                    label: "Confidence",
+                    extraActive: confidenceFilterOn(confidenceFilter),
+                    extra: (
+                      <ColumnFilterButton
+                        label="Confidence"
+                        active={confidenceFilterOn(confidenceFilter)}
+                        icon={<Filter size={11} aria-hidden="true" />}
+                      >
+                        {() => (
+                          <ConfidenceFilterForm
+                            value={confidenceFilter}
+                            onChange={(next) => setView({ confidenceFilter: next, page: 1 })}
+                          />
+                        )}
+                      </ColumnFilterButton>
+                    ),
+                  })}
+                  {SortHeader({
+                    sort: "pages",
+                    label: "Pages",
+                    extraActive: rangeOn(pagesRange),
+                    extra: (
+                      <ColumnFilterButton
+                        label="Pages"
+                        active={rangeOn(pagesRange)}
+                        icon={<Filter size={11} aria-hidden="true" />}
+                      >
+                        {(close) => (
+                          <NumberRangeForm
+                            value={pagesRange}
+                            onApply={(next) => {
+                              setView({ pagesRange: next, page: 1 });
+                              close();
+                            }}
+                          />
+                        )}
+                      </ColumnFilterButton>
+                    ),
+                  })}
                   {LIVE_METRICS.map((metric) => (
                     <Fragment key={metric.id}>
                       {SortHeader({ sort: metric.id, label: metric.tableLabel ?? metric.label, filter: metric.id })}

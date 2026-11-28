@@ -375,6 +375,19 @@ function sideValue(row: ManualReviewRow, field: string, side: number, tokens: st
   return sides[side] ?? "";
 }
 
+/** 2026-11-25 (user): the pipeline value's confidence, "(87%)", after the value on the Pipeline
+ * row -- or on a cell every side shares, Pipeline among them. None for Skipped / no value. */
+function pipelineConfidence(row: ManualReviewRow, field: string, shown: string, isPipeline: boolean): ReactNode {
+  const confidence = row.confidences?.[field];
+  if (confidence == null || !isPipeline) return null;
+  if (!shown.trim() || shown.trim().toLowerCase() === "skipped") return null;
+  return (
+    <span className="excel-compare-conf" title="Pipeline confidence">
+      {" "}({confidence}%)
+    </span>
+  );
+}
+
 /** A Correct record whose sides read the same everywhere: one row. Otherwise a row per
  * source, so the algo values show as the chart view shows them (2026-10-29). */
 function oneRow(row: ManualReviewRow, fields: string[], tokens: string[]): boolean {
@@ -548,6 +561,8 @@ export default function ManualReviewView({ onBack, onOpenChart, chartHref }: Pro
     bundle && activeKey && activeKey !== "display_all" ? bundle.comparisons[activeKey] ?? null : null;
   const tokens = result?.tokens ?? CLASSIC_META.tokens;
   const shortSides = result?.shortSides ?? CLASSIC_META.shortSides;
+  // The Pipeline Output's side in this comparison (-1: not in it).
+  const pipelineSide = shortSides.indexOf("Pipeline");
 
   // Files uploaded earlier, back from the browser's storage.
   useEffect(() => {
@@ -615,6 +630,8 @@ export default function ManualReviewView({ onBack, onOpenChart, chartHref }: Pro
   const streamRef = useRef<AbortController | null>(null);
   // Set when Stop ends a comparison early: the charts loaded so far stay on screen.
   const [stopped, setStopped] = useState<{ loaded: number; total: number } | null>(null);
+  // Charts the backend could not compare (2026-11-25, user: one chart's error never stops the rest).
+  const [skipped, setSkipped] = useState<{ pdfId: string; detail: string }[]>([]);
 
   function stopCompare() {
     const controller = streamRef.current;
@@ -685,6 +702,7 @@ export default function ManualReviewView({ onBack, onOpenChart, chartHref }: Pro
     setComparing(true);
     setError(null);
     setStopped(null);
+    setSkipped([]);
     setView({ filter: "ALL", page: 1, fieldFilters: {}, valueFilters: {}, valueSides: {}, filterField: "" });
     lastViewKey = null;
     setViewKeyState(null);
@@ -716,6 +734,9 @@ export default function ManualReviewView({ onBack, onOpenChart, chartHref }: Pro
           } else if (event.type === "error") {
             setError(`Stopped at chart ${event.pdfId}: ${event.detail}`);
             return;
+          } else if (event.type === "skipped") {
+            setSkipped((list) => [...list, { pdfId: event.pdfId, detail: event.detail }]);
+            setProgress((p) => (p ? { ...p, loaded: p.loaded + 1 } : p));
           } else if (current && event.type === "chart") {
             const parts = event.comparisons ?? (() => {
               const { type: _type, pdfId: _pdfId, lastRunAt: _lastRunAt, comparisons: _none, ...part } = event;
@@ -1026,6 +1047,19 @@ export default function ManualReviewView({ onBack, onOpenChart, chartHref }: Pro
           : ""}
       </p>
       {error ? <div className="error-banner">{error}</div> : null}
+      {skipped.length && bundle ? (
+        <details className="excel-compare-skipped">
+          <summary>
+            {skipped.length} chart{skipped.length === 1 ? "" : "s"} skipped (could not be compared); the
+            rest are compared. Counts and downloads leave {skipped.length === 1 ? "it" : "them"} out.
+          </summary>
+          <ul>
+            {skipped.map((s) => (
+              <li key={s.pdfId}><strong>{s.pdfId}</strong>: {s.detail}</li>
+            ))}
+          </ul>
+        </details>
+      ) : null}
       {stopped && bundle ? (
         <p className="accuracy-note excel-compare-stopped">
           Stopped after {stopped.loaded} of {stopped.total} charts. Counts and results cover those charts only;
@@ -1433,6 +1467,12 @@ export default function ManualReviewView({ onBack, onOpenChart, chartHref }: Pro
                               title={partial ? "Partial match: same type, less or other detail (0.5 on the Accuracy View)" : undefined}
                             >
                               {sideValue(row, field, side, tokens) || "—"}
+                              {pipelineConfidence(
+                                row,
+                                field,
+                                sideValue(row, field, side, tokens),
+                                pipelineSide >= 0 && (side === pipelineSide || agreed || !span),
+                              )}
                               {partial && side === 0 ? <span className="excel-compare-partial-mark" aria-label="Partial">!</span> : null}
                             </td>
                           );

@@ -1,4 +1,4 @@
-import { CONFIDENCE_FIELDS, chartConfidence, featureConfidences, levelLabel, pageConfidence, type ChartConfidence, type PageConfidence } from "./confidenceLevel";
+import { CONFIDENCE_FIELDS, chartConfidence, featureConfidences, rawFeatureConfidences, isCriticalPageType, levelLabel, pageConfidence, type ChartConfidence, type PageConfidence } from "./confidenceLevel";
 import type { ImagingManifestDetails,
   ImagingDocumentResponse,
   ImagingPageResult,
@@ -70,7 +70,7 @@ export const METRICS: {
     label: "Codable / Non-Codable",
     tableLabel: "Codability",
     binary: true,
-    rule: "Codable / Non-Codable equals the Final or Extracted value. A Blank / Junk page is Non-Codable on either side, so a page both call Blank / Junk is a Match. Discharge (either side) is not scored.",
+    rule: "Codable / Non-Codable equals the Final or Extracted value. A Blank / Junk page is Non-Codable on either side, so a page both call Blank / Junk is a Match. The pipeline's Discharge against a ground-truth Codable is a Match; any other Discharge (either side) is not scored.",
   },
   {
     id: "signature",
@@ -257,10 +257,16 @@ function algoInvoice(page: ImagingPageResult): boolean {
 function addExtra(extra: ExtraCounts, page: ImagingPageResult): void {
   const truth = yesNo(page.groundTruth?.isVisible);
   if (truth) {
-    if (page.isVisible == null) extra.visibility.na += 1;
+    // Is Readable (2026-11-28, user): the pipeline's is_readable, else the page-tag model's
+    // visibility; against the ground truth's Yes / No.
+    const high = page.isReadable ?? page.isVisible;
+    // Readability v2 (2026-11-28): a blank page (R0, Not Applicable) or one the reviewer calls blank is not counted.
+    const blankTruth = /^\s*(yes|y|true|blank)/i.test(String(page.groundTruth?.blankPage ?? ""));
+    if (page.readabilityRule === "R0" || blankTruth) extra.visibility.na += 1;
+    else if (high == null) extra.visibility.na += 1;
     else {
       extra.visibility.scored += 1;
-      if (page.isVisible === (truth === "yes")) extra.visibility.match += 1;
+      if (high === (truth === "yes")) extra.visibility.match += 1;
     }
   }
   const gt = gtInvoice(page);
@@ -335,6 +341,12 @@ export type PageAccuracy = {
   confidence?: PageConfidence;
   /** Every feature's confidence, Blank / Junk pages included (Confidence Analysis). */
   features?: Record<string, number>;
+  /** Page Type / Codability confidences before their calibration curve (a refit's input). */
+  rawFeatures?: Record<string, number>;
+  /** The page classifier's model / keyword agreement tier (A-E), for the Agreement view. */
+  tier?: string | null;
+  /** A critical page (CRITICAL_PAGE_TYPES, its Final page type; 2026-11-23, user). */
+  critical?: boolean;
 };
 
 /** The value columns of the page-level download, in order: [name, ground truth, pipeline
@@ -846,8 +858,16 @@ function pageScores(
   const gtDischarge = /^discharge$/i.test(text(page.groundTruth?.pageType)) || /discharge/i.test(text(page.groundTruth?.codeable));
   // 2026-11-14 (user): Discharge is not scored (either side); a page both call Blank / Junk matches.
   const pipelineDischarge = !pipelineBlankJunk && /discharge/i.test(text(page.finalCodeable) || text(page.isCodeable));
-  const codeable = gtDischarge || pipelineDischarge
+  // 2026-11-28 (user): the pipeline's Discharge against a ground-truth Codable is a Match; against
+  // anything else it is still not scored.
+  const gtSaysCodable = (() => {
+    const t = text(gtForCodable?.codeable).toLowerCase();
+    return /cod/.test(t) && !/non|not/.test(t) && !/discharge/.test(t);
+  })();
+  const codeable = gtDischarge
     ? null
+    : pipelineDischarge
+    ? (gtSaysCodable ? "yes" : null)
     : blankOrJunk && pipelineBlankJunk
     ? "yes"
     : finalOrExtractedMatch(
@@ -1074,6 +1094,9 @@ export function scoreChart(
       values: pageValues(raw, doc.manifest),
       confidence: pageConfidence(raw),
       features: featureConfidences(raw),
+      rawFeatures: rawFeatureConfidences(raw),
+      tier: raw.classificationTier ?? null,
+      critical: isCriticalPageType(raw.finalPageType),
     });
     if (pageOverall) {
       add(overall, pageOverall.verdict);
@@ -1140,7 +1163,7 @@ export function pageAccuracyTable(charts: ChartAccuracy[], withValues = false): 
   const header = ["Chart Name", "Page Number", "File Name",
     ...live.map((metric) => metric.label), "Overall", "Streams Matched",
     // Confidence (2026-11-19, user): the page's level and %, then each metric's.
-    "Page Confidence", "Page Confidence %",
+    "Page Confidence", "Page Confidence %", "Page Score %",
     ...CONFIDENCE_FIELDS.map(([, label]) => `Conf ${label}`), ...values];
   const rows: (string | number)[][] = [];
   for (const chart of charts) {
@@ -1157,11 +1180,13 @@ export function pageAccuracyTable(charts: ChartAccuracy[], withValues = false): 
         // "6 of 7", not "6/7": Excel reads that as a date (2026-11-09, user).
         page.matches == null ? "" : `${page.matches} of ${OVERALL_STREAMS}`,
         page.confidence ? levelLabel(page.confidence.level) : "",
-        page.confidence?.value == null ? "" : `${Math.round(page.confidence.value * 100)}%`,
-        ...CONFIDENCE_FIELDS.map(([key]) => {
-          const field = page.confidence?.fields.find((f) => f.key === key);
-          return field ? `${Math.round(field.value * 100)}%` : "";
-        }),
+        pct1(page.confidence?.value),
+        // 2026-11-25 (user): the average of the page's metric confidences.
+        pct1(page.confidence?.score),
+        // 2026-11-23 (user: the download must match the Confidence Analysis): each metric's
+        // confidence as the analysis reads it (page.features, on every scored page, Blank / Junk
+        // pages included), to one decimal so a page sits in the same band (94.6% is 90-95%).
+        ...CONFIDENCE_FIELDS.map(([key]) => pct1(page.features?.[key])),
         ...values.map((column) => page.values?.[column] ?? ""),
       ]);
     }
@@ -1183,11 +1208,20 @@ export function chartAccuracyTable(charts: ChartAccuracy[]): Table {
       chart.chartName, chart.runId ?? "", chart.batchId ?? "", chart.chartCluster ?? "", chart.pages.length,
       ...live.map((metric) => pct(accuracyPercent(chart.metrics[metric.id]))),
       pct(accuracyPercent(chart.overall)),
-      cc ? levelLabel(cc.level) : "", cc?.value == null ? "" : `${Math.round(cc.value * 100)}%`,
+      cc ? levelLabel(cc.level) : "", pct1(cc?.value),
       cc ? cc.counts.high : "", cc ? cc.counts.medium : "", cc ? cc.counts.low : "",
     ];
   });
   return { header, rows };
+}
+
+/** A 0-1 confidence as a % with one decimal ("94.6%"), "" when none: the Confidence Analysis
+ * bands it unrounded, so the download must not round it into the next band. */
+function pct1(value: number | null | undefined): string {
+  // The value banded (4 decimals, round4), then cut, not rounded, to one decimal: 94.96% stays
+  // 94.9%, never 95.0%, so the % never reads a band the level does not.
+  if (value == null || !Number.isFinite(value)) return "";
+  return `${(Math.floor(Math.round(value * 10000) / 10 + 1e-6) / 10).toFixed(1)}%`;
 }
 
 export function pageAccuracyCsv(charts: ChartAccuracy[], withValues = false): string {

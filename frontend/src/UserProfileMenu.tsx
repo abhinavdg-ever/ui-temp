@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { ClipboardList, Database, FlaskConical, Layers, LogOut, Search, Users } from "lucide-react";
+import { ClipboardList, Database, FlaskConical, Gauge, Layers, LogOut, Search, Users } from "lucide-react";
 import { type DbStore } from "./dbBackend";
 import { roleLabel } from "./UsersView";
 
@@ -26,6 +26,9 @@ type Props = {
   dbStore?: DbStore;
   dbStores?: DbStore[];
   onChangeDbStore?: (store: DbStore) => void;
+  /** Admins on the Accuracy view (2026-11-25, user): Page Type / Codability calibration on the
+   * pages listed. ``status`` names what is calibrated; each action resolves to an error or null. */
+  calibration?: { status: string; on: boolean; calibrate: () => Promise<string | null>; reset: () => Promise<string | null> };
   onLogout: () => void;
 };
 
@@ -43,9 +46,15 @@ export default function UserProfileMenu({
   dbStore,
   dbStores = [],
   onChangeDbStore,
+  calibration,
   onLogout,
 }: Props) {
   const [open, setOpen] = useState(false);
+  const [calibrationNote, setCalibrationNote] = useState<string | null>(null);
+  const calibrate = (action: () => Promise<string | null>, busy: string) => {
+    setCalibrationNote(busy);
+    void action().then((error) => setCalibrationNote(error));
+  };
   const rootRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -144,6 +153,44 @@ export default function UserProfileMenu({
                 ))}
               </span>
             </div>
+          ) : null}
+
+          {calibration ? (
+            <>
+              {/* 2026-11-25 (user): one row, an Off | On switch like the others. On fits Page Type /
+                  Codability to their measured accuracy on the pages listed; Off goes back to the raw
+                  confidence. To refit after changing the filter: Off, then On. */}
+              <div
+                className="user-menu-item include-extracted-row"
+                role="group"
+                aria-label="Calibrate Confidence"
+                title={`On: Page Type / Codability confidence fitted to its measured accuracy on the pages listed (the current filter). Off: the raw confidence. Now: ${calibration.status}. To refit on other pages: Off, then On.`}
+              >
+                <Gauge size={14} aria-hidden="true" />
+                <span className="user-menu-switch-label">Calibrate Confidence</span>
+                <span className="include-extracted">
+                  {(["Off", "On"] as const).map((choice) => {
+                    const on = choice === "On";
+                    return (
+                      <button
+                        key={choice}
+                        type="button"
+                        className={`include-extracted-option${calibration.on === on ? " is-active" : ""}`}
+                        aria-pressed={calibration.on === on}
+                        onClick={() => {
+                          if (calibration.on === on) return;
+                          if (on) calibrate(calibration.calibrate, "Calibrating…");
+                          else calibrate(calibration.reset, "Clearing…");
+                        }}
+                      >
+                        {choice}
+                      </button>
+                    );
+                  })}
+                </span>
+              </div>
+              {calibrationNote ? <p className="user-menu-note">{calibrationNote}</p> : null}
+            </>
           ) : null}
 
           {onOpenReviewLog && currentView !== "review-log" ? (

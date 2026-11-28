@@ -4,6 +4,8 @@ import GroundTruthBanner, { pageUpdate } from "./GroundTruthBanner";
 import { CalendarDays, Check, ChevronLeft, ChevronRight, CircleMinus, Pencil, Plus, Save, X } from "lucide-react";
 import {
   getChartGroundTruth,
+  getFolderQaGroundTruth,
+  saveQaGroundTruth,
   saveChartGroundTruth,
   savePageGroundTruth,
   type ChartGroundTruth,
@@ -19,7 +21,7 @@ import {
   savePageSequences,
 } from "./api";
 import { asManifestMember, credentialsVerdict, memberPipeline, memberTruth, noValue, pageTypeOut } from "./accuracy";
-import { levelLabel, pageConfidence } from "./confidenceLevel";
+import { MEMBER_NOT_FOUND, levelLabel, pageConfidence } from "./confidenceLevel";
 import {
   duplicateDisplayConfidence,
   formatDuplicateLabel,
@@ -53,6 +55,7 @@ import {
 } from "./ReviewTables";
 import { memberDisplayName, properName } from "./properName";
 import { ClientViewContext, scoreFinalOnly } from "./clientView";
+import { QaTruthContext, isQaUser, qaKey, type QaPage } from "./qaColumn";
 import { dobMatchesManifest, nameMatchesManifest } from "./memberMatch";
 
 const DEFAULT_SECTIONS: ImagingSectionsProcessed = {
@@ -285,6 +288,20 @@ const GOOD_AT = 80;
 const REVIEW_BELOW = 50;
 
 /** A Final value's confidence when the run stored one, else the Extracted value's. */
+const MEMBER_CONF_KEYS = ["member_name", "member_dob", "member_id"];
+
+/** A member field's confidence (2026-11-23, user: a Not Found DOB showed the page's 55.7%): its own
+ * Final confidence; a field not found with none reads MEMBER_NOT_FOUND (80%); a field read without
+ * one shows the page's one member confidence only on rows from before the per-field confidences. */
+function memberFieldConfidence(page: ImagingPageResult, key: string, value: string | null | undefined): number | null {
+  const stored = page.finalConfidences?.[key];
+  if (typeof stored === "number") return stored;
+  const found = (value ?? "").trim() !== "" && (value ?? "").trim().toLowerCase() !== "not found";
+  if (!found) return MEMBER_NOT_FOUND;  // 2026-11-23 (user): not found, no confidence -> 80%
+  if (MEMBER_CONF_KEYS.some((k) => typeof page.finalConfidences?.[k] === "number")) return null;
+  return page.memberConfidence ?? null;
+}
+
 function finalOr(page: ImagingPageResult, key: string, extracted: number | null | undefined): number | null {
   const stored = page.finalConfidences?.[key];
   return typeof stored === "number" ? stored : extracted ?? null;
@@ -365,10 +382,20 @@ function fmtHandwriting(
 // two-class model the page was classified but these were never measured.
 const NOT_MEASURED = "Not Available";
 
-function fmtVisibility(value: boolean | null | undefined, processed = true): string {
+/** Is Readable (2026-11-28, user; was Visibility): Yes / No from the is_readable column
+ * (core-pipeline modules/ocr/readability.py). A page of an older run has none: its page-tag
+ * visibility is shown as it was, Visible / Not visible (2026-11-28, user). */
+function fmtReadability(
+  page: Pick<ImagingPageResult, "isReadable" | "isVisible" | "readabilityRule" | "readabilityReview">,
+  processed = true,
+): string {
   if (!processed) return YET_TO_PROCESS;
-  if (value === null || value === undefined) return NOT_MEASURED;
-  return value ? "Visible" : "Not visible";
+  // Readability v2 (2026-11-28): R0 = a blank page, Not Applicable; the review band is marked.
+  if (page.readabilityRule === "R0") return "Not Applicable (blank page)";
+  const review = page.readabilityReview ? " · Review" : "";
+  if (page.isReadable === true || page.isReadable === false) return (page.isReadable ? "Yes" : "No") + review;
+  if (page.isVisible === null || page.isVisible === undefined) return NOT_MEASURED;
+  return page.isVisible ? "Visible" : "Not visible";
 }
 
 /** Handwritten share of the page as a band; the model's exact figure is
@@ -540,7 +567,7 @@ function pageTypeOf(page: ImagingPageResult): string | null {
   return type;
 }
 const YES_NO_CHOICES = ["Yes", "No"] as const;
-const VISIBILITY_CHOICES = ["Visible", "Not visible"] as const;
+const VISIBILITY_CHOICES = ["Yes", "No"] as const;
 // An empty ground-truth cell reads "Not Found"; typing it (or NA) clears the cell.
 const CLEARED_ENTRY = new Set(["", "na", "n/a", "not found", "not available"]);
 const PLACEHOLDER_ENTRY = new Set(["yet to process"]);
@@ -703,11 +730,12 @@ function yesNo(value: string | null | undefined): "yes" | "no" | null {
   return null;
 }
 
-/** page_ground_truth.is_visible holds Yes / No; the cell offers Visible / Not visible. */
+/** page_ground_truth.is_visible holds Yes / No; the cell offers Is Readable Yes / No
+ * (2026-11-28, user: was Visible / Not visible). */
 function visibilityLabel(value: string | null | undefined): string {
   const side = yesNo(value);
-  if (side === "yes") return "Visible";
-  if (side === "no") return "Not visible";
+  if (side === "yes") return "Yes";
+  if (side === "no") return "No";
   return (value ?? "").trim();
 }
 
@@ -715,8 +743,8 @@ function visibilityStored(shown: string): string | null {
   const text = cleanGt(shown);
   if (!text) return null;
   const folded = text.toLowerCase();
-  if (folded === "visible" || folded === "good visibility") return "Yes";
-  if (folded === "not visible" || folded === "bad visibility") return "No";
+  if (folded === "yes" || folded === "high" || folded === "visible" || folded === "good visibility") return "Yes";
+  if (folded === "no" || folded === "low" || folded === "not visible" || folded === "bad visibility") return "No";
   return text;
 }
 
@@ -820,6 +848,25 @@ function groundTruthBody(
   };
 }
 
+/** A page's QA values by Page Details row id (every Ground Truth field), from its QA entry. */
+function qaStoredValues(qa: QaPage | null | undefined): Record<string, string> {
+  return Object.fromEntries(
+    Object.keys(storedGroundTruth(null)).map((id) => [id, String(qa?.[qaKey(id)] ?? "").trim()]),
+  );
+}
+
+/** 2026-11-25 (user): a page's QA entry as its ground truth, for the Accuracy view's QA
+ * scoring -- the same conversion a Ground Truth save makes. A member name / DOB / ID the QA
+ * gave as a value (not Yes / No) means "found on the page": Yes. */
+export function qaGroundTruth(page: ImagingPageResult, qa: QaPage): PageGroundTruth {
+  const values = qaStoredValues(qa);
+  for (const id of ["name", "dob", "member_id"]) {
+    const value = values[id];
+    if (value && !yesNo(value) && !["not found", "skipped"].includes(value.toLowerCase())) values[id] = "Yes";
+  }
+  return groundTruthBody({ ...page, groundTruth: null }, values);
+}
+
 /** Fields the save request actually writes. */
 const PERSISTED_GT = new Set([
   "name",
@@ -851,7 +898,9 @@ const UNCOMPARED = new Set(["", "na", "n/a", "not found", "not available", "yet 
 /** The pipeline's value offered as the ground truth on a page nobody has labelled. */
 function confirmedValue(processed: string): string {
   // "Yes (to page 4)" is offered as the ground-truth choice "Yes".
-  const text = processed.trim().replace(/\s*\(to page [^)]*\)$/i, "");
+  // A member value's "(Yes)" / "(No)" (is it the manifest member) is not part of it: the QA
+  // column offers "Brown Scott", not "Brown Scott (Yes)" (2026-11-25).
+  const text = processed.trim().replace(/\s*\(to page [^)]*\)$/i, "").replace(/\s*\((yes|no)\)$/i, "");
   if (!text || text === YET_TO_PROCESS || text === SKIPPED || text === NOT_FOUND) return "";
   return text;
 }
@@ -930,6 +979,46 @@ function groundTruthMark(
   return entered === final ? "match" : "mismatch";
 }
 
+/** 2026-11-25 (user): the QA Ground Truth's tick / cross. A QA sheet writes values its own way,
+ * so each side is folded first: a member's "(Yes)" / "(No)" dropped, a date as YYYY-MM-DD
+ * (9/3/1942 = 1942-09-03), a name as its words in any order, an ID by its letters and digits
+ * (35895257 matches "MRN: 35895257"). Final or Extracted matching is a match, as for Ground
+ * Truth; a row with its own scoring (Page Type) uses it. Empty QA: no mark. */
+function qaMark(row: CompareRow, qa: string): "match" | "partial" | "mismatch" | null {
+  const value = qa.trim();
+  if (!value || row.noMark || row.noGroundTruth) return null;
+  if (row.compare) return row.compare(value);
+  if (row.presence && yesNo(value)) return enteredMark(row.extracted, row.processed, value, true);
+  const date = (raw: string): string | null => {
+    const iso = /^(\d{4})-(\d{1,2})-(\d{1,2})/.exec(raw);
+    if (iso) return `${iso[1]}-${iso[2].padStart(2, "0")}-${iso[3].padStart(2, "0")}`;
+    const us = /^(\d{1,2})\/(\d{1,2})\/(\d{4})$/.exec(raw);
+    return us ? `${us[3]}-${us[1].padStart(2, "0")}-${us[2].padStart(2, "0")}` : null;
+  };
+  const fold = (raw: string): string => {
+    const text = raw.replace(/\s*\((yes|no)\)\s*$/i, "").trim();
+    const asDate = date(text);
+    if (asDate) return asDate;
+    return text.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim().split(" ").sort().join(" ");
+  };
+  const idCore = (raw: string) => raw.toLowerCase().replace(/[^a-z0-9]/g, "");
+  const same = (pipeline: string): boolean => {
+    if (!valueFound(pipeline)) return false;
+    if (row.id === "member_id") {
+      const a = idCore(value);
+      return a !== "" && pipeline.split("|").some((part) => {
+        const b = idCore(part.replace(/\s*\((yes|no)\)\s*$/i, ""));
+        return b !== "" && (b === a || b.endsWith(a) || a.endsWith(b));
+      });
+    }
+    return fold(pipeline) === fold(value);
+  };
+  const qaNone = !valueFound(value);
+  if (qaNone) return !valueFound(row.processed) ? "match" : "mismatch";
+  if (same(row.processed) || (!scoreFinalOnly() && same(row.extracted))) return "match";
+  return "mismatch";
+}
+
 function enteredMark(
   extracted: string,
   final: string,
@@ -966,9 +1055,15 @@ function CompareSection({
   offered,
   problems,
   marksOff = false,
+  qaMode = false,
+  truthValues,
 }: {
   title: string;
   rows: CompareRow[];
+  /** The testing user (2026-11-25): Ground Truth read only (``truthValues``), and the editable
+   * column is QA Ground Truth (``values`` are the page's QA values). */
+  qaMode?: boolean;
+  truthValues?: Record<string, string>;
   /** The page is Blank / Junk on both sides: no marks but on the Blank / Junk row. */
   marksOff?: boolean;
   editingId: string | null;
@@ -994,6 +1089,8 @@ function CompareSection({
   problems?: Record<string, string>;
 }) {
   const truthColumn = !compact || withTruth || !readOnly;
+  // 2026-11-25 (user): the testing user's QA Ground Truth, read only, after Ground Truth.
+  const qa = useContext(QaTruthContext);
   // The client's copy: no Extracted column, and Final is headed Algorithm.
   const finalOnly = useContext(ClientViewContext);
   const finalHeading = finalOnly ? "Algorithm" : "Final";
@@ -1004,7 +1101,7 @@ function CompareSection({
         {toolbar}
       </div>
       <table
-        className={`imaging-detail-table imaging-value-table${compact ? " is-compact" : ""}${finalOnly ? " is-final-only" : ""}`}
+        className={`imaging-detail-table imaging-value-table${compact ? " is-compact" : ""}${finalOnly ? " is-final-only" : ""}${qa ? " has-qa" : ""}`}
       >
         {compact ? (
           <colgroup>
@@ -1012,6 +1109,7 @@ function CompareSection({
             {finalOnly ? null : <col className="col-extracted" />}
             <col className="col-processed" />
             {truthColumn ? <col className="col-gt" /> : null}
+            {qa ? <col className="col-qa" /> : null}
           </colgroup>
         ) : (
           <colgroup>
@@ -1021,6 +1119,7 @@ function CompareSection({
             <col className="col-confidence" />
             <col className="col-gap" />
             <col className="col-gt" />
+            {qa ? <col className="col-qa" /> : null}
           </colgroup>
         )}
         <thead>
@@ -1030,6 +1129,7 @@ function CompareSection({
               {finalOnly ? null : <th scope="col">Extracted</th>}
               <th scope="col">{finalHeading}</th>
               {truthColumn ? <th scope="col">Ground Truth</th> : null}
+              {qa ? <th scope="col" className="qa-shade">QA Ground Truth</th> : null}
             </tr>
           ) : (
             <tr>
@@ -1041,6 +1141,7 @@ function CompareSection({
               <th scope="col" className="gt-shade">
                 Ground Truth
               </th>
+              {qa ? <th scope="col" className="qa-shade">QA Ground Truth</th> : null}
             </tr>
           )}
         </thead>
@@ -1064,6 +1165,20 @@ function CompareSection({
                 className={compact ? (row.gtRowSpan ? "gt-merged" : undefined) : `gt-shade${row.gtRowSpan ? " gt-merged" : ""}`}
                 rowSpan={row.gtRowSpan}
               >
+                {qaMode ? (
+                  <GroundTruthCell
+                    row={row}
+                    readOnly
+                    editing={false}
+                    value={truthValues?.[row.id] ?? ""}
+                    saving={false}
+                    onCommit={() => undefined}
+                    onAccept={() => undefined}
+                    onCancel={() => undefined}
+                    onDraft={() => undefined}
+                    onStartEdit={() => undefined}
+                  />
+                ) : (
                 <GroundTruthCell
                   row={row.l2Of ? { ...row, choices: pageL2Choices(values[row.l2Of]) } : row}
                   readOnly={readOnly}
@@ -1079,7 +1194,8 @@ function CompareSection({
                   onDraft={onDraft}
                   onStartEdit={() => onStartEdit(row.id)}
                 />
-                {problems?.[row.id] ? (
+                )}
+                {!qaMode && problems?.[row.id] ? (
                   <p className="imaging-gt-problem" role="alert">
                     {problems[row.id]}
                   </p>
@@ -1087,6 +1203,38 @@ function CompareSection({
               </td>
               </>
               )}
+              {qa ? (
+                <td className="qa-shade">
+                  {qaMode && !row.noGroundTruth ? (
+                    <GroundTruthCell
+                      row={{
+                        ...row,
+                        // A QA value is the value itself (a name, a date), not Yes / No; one per row.
+                        presence: false,
+                        gtRowSpan: undefined,
+                        gtHidden: undefined,
+                        truthShown: undefined,
+                        fixedText: undefined,
+                        noGroundTruth: false,
+                        compare: (truth: string) => qaMark(row, truth),
+                        ...(row.l2Of ? { choices: pageL2Choices(values[row.l2Of]) } : {}),
+                      }}
+                      readOnly={readOnly}
+                      editing={editingId === row.id}
+                      value={values[row.id] ?? ""}
+                      saving={saving}
+                      verdict={verdicts[row.id]}
+                      suggest={!withTruth}
+                      offered={offered}
+                      onCommit={(next) => onCommit(row.id, next)}
+                      onAccept={(next) => onAccept(row.id, next)}
+                      onCancel={onCancel}
+                      onDraft={onDraft}
+                      onStartEdit={() => onStartEdit(row.id)}
+                    />
+                  ) : null}
+                </td>
+              ) : null}
             </tr>
           ))}
         </tbody>
@@ -2014,6 +2162,12 @@ function PageDetails({
   groundTruthLeave?: MutableRefObject<GroundTruthLeave | null>;
 }) {
   const frozen = useChartFrozen();
+  // 2026-11-25 (user): the testing user sees the chart's QA ground truth beside Ground Truth
+  // (a column only when the chart has any).
+  const [qaPages, keepQaPage] = useQaPages(folderId);
+  const qaPage: QaPage | null = qaPages ? (qaPages[String(page.pageNumber)] ?? {}) : null;
+  // The testing user edits QA ground truth here; Ground Truth is read only for them.
+  const qaMode = qaPage !== null;
   const [editingId, setEditingId] = useState<string | null>(null);
   const [draft, setDraft] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
@@ -2035,7 +2189,9 @@ function PageDetails({
   // 2026-11-14 (user): name, DOB and member ID each carry their own confidence (Final);
   // rows written before that show the page's one member confidence on all three.
   const memberConfOf = (key: string) =>
-    fmtConfidence(finalOr(page, key, page.memberConfidence), sections.member, memberShownSkip);
+    fmtConfidence(memberFieldConfidence(page, key,
+      key === "member_name" ? page.memberName : key === "member_dob" ? page.memberDob : page.memberId),
+    sections.member, memberShownSkip);
   // Scored against the manifest: a name or DOB that is not the member's counts as none
   // (2026-10-27, user). The values shown stay as read.
   const scoredPage = asManifestMember(page, manifest);
@@ -2092,13 +2248,14 @@ function PageDetails({
     signers.length > 1
       ? numbered(signers.map((signer) => text(signer.credentials) || NOT_FOUND))
       : providerCredentials || NOT_FOUND;
-  const stored = storedGroundTruth(page.groundTruth);
+  const truthStored = storedGroundTruth(page.groundTruth);
+  const stored: Record<string, string> = qaMode ? qaStoredValues(qaPage) : truthStored;
   // Pipeline values the untouched cells offer (filled as the cells render).
   const offered = useRef<Record<string, string>>({});
   const values = { ...stored, ...edits };
   // The ground truth's Duplicate as entered (saved or not): Yes shows Page Type / Subtype as
   // Not Found.
-  const gtDup = duplicateSide(values.duplicate ?? page.groundTruth?.isDuplicate) === "yes";
+  const gtDup = duplicateSide((qaMode ? truthStored.duplicate : values.duplicate) ?? page.groundTruth?.isDuplicate) === "yes";
   // 2026-11-06 (user): nothing is checked across fields; Save never waits.
   const problems: Record<string, string> = {};
   const dirty =
@@ -2118,6 +2275,7 @@ function PageDetails({
   }
 
   async function acceptAll(): Promise<boolean> {
+    if (qaMode) return saveQa();
 
     // Every field with no ground truth that the reviewer did not touch takes its Final value
     // (2026-11-04 / 11-05, user), as if each had been accepted.
@@ -2182,7 +2340,7 @@ function PageDetails({
 
   // A page nobody has labelled offers the pipeline's values; read only (a chart marked
   // Reviewed), the compact pane shows Field / Final only.
-  const withTruth = Object.entries(page.groundTruth ?? {}).some(
+  const gtWithTruth = Object.entries(page.groundTruth ?? {}).some(
     ([key, value]) =>
       key !== "pageNumber" &&
       key !== "sourcePageId" &&
@@ -2191,6 +2349,45 @@ function PageDetails({
       value != null &&
       String(value).trim() !== "",
   );
+  // QA mode: "labelled" means the page has any QA value (else the pipeline's values are offered).
+  const withTruth = qaMode ? Object.values(stored).some((value) => value.trim() !== "") : gtWithTruth;
+
+  /** QA mode's Save (2026-11-25, user): the QA fields changed -- and, on a page with no QA yet,
+   * the untouched ones' offered pipeline values, as Ground Truth's first save does -- to
+   * qa_ground_truth. */
+  async function saveQa(): Promise<boolean> {
+    const merged: Record<string, string> = { ...stored, ...edits };
+    if (!withTruth) {
+      for (const [id, value] of Object.entries(offered.current)) {
+        if (edits[id] === undefined && !(merged[id] ?? "").trim()) merged[id] = value;
+      }
+    }
+    if (editingId && draft != null) merged[editingId] = normalizeEntry(editingId, draft) ?? draft.trim();
+    if (!subtypeFitsType(merged.page_type, merged.page_subtype)) merged.page_subtype = "";
+    const changed: Record<string, string> = {};
+    for (const id of new Set([...Object.keys(stored), ...Object.keys(merged)])) {
+      if ((merged[id] ?? "") !== (stored[id] ?? "")) changed[qaKey(id)] = merged[id] ?? "";
+    }
+    if (!Object.keys(changed).length) {
+      finishReview();
+      return true;
+    }
+    setSaving(true);
+    setSaveError(null);
+    try {
+      const saved = await saveQaGroundTruth(folderId, page.pageNumber, changed);
+      keepQaPage(String(page.pageNumber), saved.page ?? {});
+      setEdits({});
+      setVerdicts({});
+      finishReview();
+      return true;
+    } catch (err) {
+      setSaveError(saveErrorMessage(err));
+      return false;
+    } finally {
+      setSaving(false);
+    }
+  }
   /** Set a field. 2026-11-06 (user): a Page Type change clears the Page Subtype, and the
    * reviewer is not asked for one. The cleared subtype is marked entered: an empty cell with no
    * mark would offer the Final subtype again (and take it on Save). */
@@ -2241,7 +2438,10 @@ function PageDetails({
     withTruth,
     offered,
     problems,
-    readOnly: Boolean(frozen),
+    // QA mode: QA stays editable on a Reviewed chart (the freeze is the client's ground truth).
+    readOnly: qaMode ? false : Boolean(frozen),
+    qaMode,
+    truthValues: truthStored,
     values,
     editingId,
     saving,
@@ -2302,6 +2502,7 @@ function PageDetails({
   ) : null;
 
   return (
+    <QaTruthContext.Provider value={qaPage}>
     <div className="imaging-page-details">
       {saveError ? <p className="imaging-gt-error">{saveError}</p> : null}
       <CompareSection
@@ -2348,14 +2549,16 @@ function PageDetails({
             label: "Handwritten %",
             choices: HW_AREA_CHOICES,
           }),
-          sameValue(fmtVisibility(page.isVisible, sections.hw), fmtConfidence(page.measuredConfidences?.visibility, sections.hw), {
+          // The confidence beside Is Readable is the readability confidence (v2), else the visibility model's.
+          sameValue(fmtReadability(page, sections.hw), fmtConfidence(
+            page.readabilityConfidence ?? page.measuredConfidences?.visibility, sections.hw), {
             id: "visibility",
-            label: "Visibility",
+            label: "Is Readable",
             choices: VISIBILITY_CHOICES,
           }),
           sameValue(fmtQualityTag(page.pageQualityTag, qualityKnown), fmtMeasurement(page.pageQualityConfidence, qualityKnown), {
             id: "quality",
-            label: "Quality",
+            label: "Page Quality",
             choices: QUALITY_CHOICES,
             // A placeholder grade today (CLAUDE.md section 3): labelled, not scored.
             noMark: true,
@@ -2526,6 +2729,7 @@ function PageDetails({
         ]}
       />}
     </div>
+    </QaTruthContext.Provider>
   );
 }
 
@@ -2733,7 +2937,13 @@ export function imageQualityRows(pages: ImagingPageResult[]): QualityRow[] {
   for (const page of pages) {
     const quality = algorithmQuality(page.pageQualityConfidence);
     const reasons: string[] = [];
-    if (page.isVisible === false) reasons.push("Not visible");
+    // 2026-11-28 (user): Is Readable No (not visible, or Low quality + match < 50% + Tesseract
+    // gibberish) is listed too.
+    // Readability v2 (2026-11-28): three reasons kept apart -- Not readable, Readability: review,
+    // and Low quality with a match rate under 50% (below).
+    if (page.isReadable === false) reasons.push(`Not readable${page.readabilityWhy ? ` (${page.readabilityWhy})` : ""}`);
+    else if (page.isReadable == null && page.isVisible === false) reasons.push("Not visible");
+    else if (page.readabilityReview) reasons.push(`Readability: review${page.readabilityWhy ? ` (${page.readabilityWhy})` : ""}`);
     const rate = page.ocrMatchRate;
     const finalLow = (page.pageQualityTag ?? "").trim().toLowerCase() === "low";
     if (rate != null) {
@@ -2747,13 +2957,14 @@ export function imageQualityRows(pages: ImagingPageResult[]): QualityRow[] {
 function ImageQualityTable({ rows, processed }: { rows: QualityRow[]; processed: boolean }) {
   if (!processed) return <div className="ocr-empty">{YET_TO_PROCESS}</div>;
   if (rows.length === 0) {
-    return <div className="ocr-empty">No page is not visible or low quality.</div>;
+    return <div className="ocr-empty">No page is unreadable or low quality.</div>;
   }
   return (
     <div className="member-rejection">
       <p className="rejection-note">
-        Pages the page-tag model calls not visible, or Low quality with an OCR match rate under 50% (three
-        engines when Doc Intel read the page, else Docling vs Tesseract):{" "}
+        Pages not readable (not visible, or Page Quality Low with an OCR match rate under 50% and
+        Tesseract gibberish), or Low quality with an OCR match rate under 50% (three engines when Doc Intel
+        read the page, else Docling vs Tesseract):{" "}
         <strong>{rows.length}</strong> ({pageList(rows.map((r) => r.page.pageNumber))}).
       </p>
       <table className="imaging-summary-table imaging-rejection-table">
@@ -2761,8 +2972,8 @@ function ImageQualityTable({ rows, processed }: { rows: QualityRow[]; processed:
           <tr>
             <th scope="col">Page</th>
             <th scope="col">Printed / HW</th>
-            <th scope="col">Quality</th>
-            <th scope="col">Visible</th>
+            <th scope="col">Page Quality</th>
+            <th scope="col">Is Readable</th>
             <th scope="col">Match rate</th>
             <th scope="col">Why</th>
           </tr>
@@ -2778,7 +2989,7 @@ function ImageQualityTable({ rows, processed }: { rows: QualityRow[]; processed:
                 const shown = tag ? tag.charAt(0).toUpperCase() + tag.slice(1).toLowerCase() : quality;
                 return shown ? `${shown} (${fmtMeasurement(page.pageQualityConfidence)})` : NOT_FOUND;
               })()}</td>
-              <td>{page.isVisible == null ? NOT_FOUND : page.isVisible ? "Yes" : "No"}</td>
+              <td>{fmtReadability(page)}</td>
               <td>{page.ocrMatchRate == null ? NOT_FOUND : `${Math.round(page.ocrMatchRate * 100)}%`}</td>
               <td>{reasons.join(", ")}</td>
             </tr>
@@ -3223,8 +3434,8 @@ function DocSummary({
             <th scope="col">Member ID</th>
             <th scope="col">Type (Printed/HW)</th>
             <th scope="col">Handwritten %</th>
-            <th scope="col">Visibility</th>
-            <th scope="col">Quality</th>
+            <th scope="col">Is Readable</th>
+            <th scope="col">Page Quality</th>
             <th scope="col" title="How far the text sits rotated counter-clockwise from upright, as scanned">Orient.</th>
             <th scope="col">Tilt</th>
             <th scope="col">Mirrored</th>
@@ -3254,7 +3465,7 @@ function DocSummary({
               <td className="imaging-mono">{p.fileName}</td>
               <td>
                 <GtCell text={fmt(p.memberName && memberDisplayName(p.memberName), sections.member, mskip)} bits={bits.memberName} />
-                <ConfLine value={fmtConfidence(finalOr(p, "member_name", p.memberConfidence), sections.member, mskip)} />
+                <ConfLine value={fmtConfidence(memberFieldConfidence(p, "member_name", p.memberName), sections.member, mskip)} />
               </td>
               <td>
                 <GtCell text={displayIsoDates(fmt(p.memberDob, sections.member, mskip))} bits={bits.memberDob} />
@@ -3262,7 +3473,7 @@ function DocSummary({
               <td>{fmt(p.memberId, sections.member, mskip)}</td>
               <td>{fmtHandwriting(pageTypeOf(p), sections.hw)}</td>
               <td>{fmtHandwrittenArea(p.handwrittenAreaPct, sections.hw)}</td>
-              <td>{fmtVisibility(p.isVisible, sections.hw)}</td>
+              <td>{fmtReadability(p, sections.hw)}</td>
               <td>
                 {fmtQualityTag(
                   p.pageQualityTag,
@@ -3357,6 +3568,11 @@ function PageConfidenceStrip({ page }: { page: ImagingPageResult }) {
         <strong>Page Confidence:</strong> {levelLabel(pc.level)}
         {pc.value != null ? ` (${Math.round(pc.value * 100)}%)` : ""}
       </span>
+      {pc.score != null ? (
+        <span>
+          <strong>Page Score:</strong> {Math.round(pc.score * 100)}%
+        </span>
+      ) : null}
       <span>
         <strong>Fields:</strong> High {pc.counts.high} · Medium {pc.counts.medium} · Low {pc.counts.low}
       </span>
@@ -4072,3 +4288,37 @@ function ExtractedList({
 }
 
 export type { ImagingTab };
+
+/** The chart's QA ground truth by page number for the testing user, fetched once a minute per
+ * chart, and a setter for one saved page; null for anyone else (no QA column), or while loading. */
+const qaPagesCache = new Map<string, { at: number; request: Promise<Record<string, QaPage>> }>();
+const QA_CACHE_MS = 60_000; // a QA file loaded in Manual Review shows within a minute
+function useQaPages(folderId: string): [Record<string, QaPage> | null, (pageNumber: string, page: QaPage) => void] {
+  const [pages, setPages] = useState<Record<string, QaPage> | null>(null);
+  useEffect(() => {
+    setPages(null);
+    if (!isQaUser() || !folderId) return undefined;
+    let live = true;
+    const cached = qaPagesCache.get(folderId);
+    let request = cached && Date.now() - cached.at < QA_CACHE_MS ? cached.request : undefined;
+    if (!request) {
+      request = getFolderQaGroundTruth(folderId).then((body) => body.pages ?? {});
+      qaPagesCache.set(folderId, { at: Date.now(), request });
+      request.catch(() => qaPagesCache.delete(folderId));
+    }
+    request
+      .then((found) => live && setPages(found))
+      .catch(() => live && setPages({}));
+    return () => {
+      live = false;
+    };
+  }, [folderId]);
+  const keep = (pageNumber: string, page: QaPage) => {
+    setPages((current) => {
+      const next = { ...(current ?? {}), [pageNumber]: page };
+      qaPagesCache.set(folderId, { at: Date.now(), request: Promise.resolve(next) });
+      return next;
+    });
+  };
+  return [pages, keep];
+}

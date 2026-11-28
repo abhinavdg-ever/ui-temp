@@ -274,10 +274,11 @@ input {
   display: flex;
   flex-direction: column;
   gap: 0.75rem;
-  max-width: 1180px;
+  /* 2026-11-23 (user): about 10% wider, less side padding (was 1180px, 1.25rem). */
+  max-width: 1300px;
   width: 100%;
   margin: 0 auto;
-  padding: 1rem 1.25rem 0.85rem;
+  padding: 1rem 0.75rem 0.85rem;
 }
 
 .landing-intro h1 {
@@ -5298,6 +5299,16 @@ input {
   color: var(--muted);
 }
 
+.viewer-menu-select {
+  margin-bottom: 0.15rem;
+  padding: 0.15rem 0.3rem;
+  border: 1px solid var(--neutral-200, #ddd);
+  border-radius: 5px;
+  background: var(--surface, #fff);
+  color: inherit;
+  font: inherit;
+}
+
 .viewer-menu-key span {
   display: inline-flex;
   align-items: center;
@@ -7041,7 +7052,7 @@ input {
 .level-text-low { color: var(--status-error-fg); }
 .accuracy-col-confidence { white-space: nowrap; font-size: 0.8rem; }
 .accuracy-extra-links { display: inline-flex; gap: 0.9rem; align-items: baseline; }
-.confidence-metrics-card { width: min(52rem, calc(100vw - 2rem)); }
+.confidence-metrics-card { width: min(76rem, calc(100vw - 2rem)); } /* 2026-11-25, user: wider (was 57rem) */
 .confidence-tabs { margin: 0.2rem 0 0.4rem; }
 .confidence-metrics-card h2 { display: flex; align-items: center; gap: 0.4rem; }
 .action-icon-btn.action-icon-only { padding-left: 0.4rem; padding-right: 0.4rem; }
@@ -7050,3 +7061,169 @@ input {
 .rerun-field select { margin-left: 0.4rem; }
 .accuracy-col-confidence .chart-glance-pill { font-size: 0.75rem; margin-right: 0.35rem; }
 .accuracy-conf-counts { opacity: 0.8; }
+
+/* 2026-11-25: the profile menu's calibration status line. */
+.user-menu-note {
+  margin: 0;
+  padding: 2px 12px 8px 34px;
+  font-size: 11px;
+  color: var(--muted, #6b7280);
+}
+
+/* Pages / Confidence column filters (2026-11-25): Min / Max boxes. */
+.number-range-form {
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+}
+
+.number-range-row {
+  display: flex;
+  gap: 0.5rem;
+}
+
+.number-range-row label {
+  display: flex;
+  flex-direction: column;
+  gap: 0.2rem;
+  flex: 1;
+  font-size: 0.72rem;
+  color: var(--muted);
+}
+
+.number-range-row input {
+  width: 100%;
+  padding: 0.28rem 0.4rem;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--card);
+  color: var(--text);
+  font: inherit;
+  font-size: 0.8rem;
+}
+
+.number-range-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 0.4rem;
+}
+
+/* Manual Review: the pipeline value's confidence in brackets (2026-11-25). */
+.excel-compare-conf {
+  color: var(--muted);
+  font-size: 0.85em;
+  white-space: nowrap;
+}
+
+/* Confidence Analysis Overview (2026-11-25): Chart Confidence, Page Confidence and Page Score,
+   each its own group of two tables (level, then each metric). */
+.confidence-group {
+  margin: 1rem 0 1.4rem;
+  padding: 0.75rem 0.9rem 0.2rem;
+  border: 1px solid var(--border);
+  border-left: 4px solid var(--brand-500);
+  border-radius: 8px;
+  background: var(--card);
+}
+.chart-details-card .confidence-group-title {
+  margin: 0 0 0.2rem;
+  font-size: 0.95rem;
+  text-transform: none;
+  letter-spacing: 0;
+  color: var(--text);
+}
+.confidence-group section { margin: 0.6rem 0 0.9rem; }
+.confidence-group h4 {
+  margin: 0 0 0.35rem;
+  font-size: 0.74rem;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--neutral-600);
+}
+
+/* Copy a Confidence Analysis table (2026-11-25): the icon after the table's heading. */
+.confidence-copy { display: inline-flex; vertical-align: middle; margin-left: 0.35rem; }
+
+/* The Overview's tables (2026-11-25): fixed column widths, the same in every group; a narrow
+   screen scrolls the table instead of squeezing it. */
+.confidence-band-table { table-layout: fixed; min-width: 67.5rem; }
+/* Numbers never break ("11,01 / 7"); only the headings wrap. */
+.confidence-band-table td { white-space: nowrap; }
+.confidence-band-table thead th { vertical-align: bottom; }
+.confidence-group section { overflow-x: auto; }
+
+/* The testing user's QA Ground Truth column (2026-11-25): after Ground Truth, read only; the
+   other columns give it room. */
+.imaging-detail-table.imaging-value-table.has-qa:not(.is-compact):not(.is-final-only) .col-field,
+.imaging-detail-table.imaging-value-table.has-qa:not(.is-compact):not(.is-final-only) thead th:nth-child(1),
+.imaging-detail-table.imaging-value-table.has-qa:not(.is-compact):not(.is-final-only) tbody th { width: 20%; }
+.imaging-detail-table.imaging-value-table.has-qa:not(.is-compact):not(.is-final-only) .col-extracted,
+.imaging-detail-table.imaging-value-table.has-qa:not(.is-compact):not(.is-final-only) .col-processed,
+.imaging-detail-table.imaging-value-table.has-qa:not(.is-compact):not(.is-final-only) thead th:nth-child(2),
+.imaging-detail-table.imaging-value-table.has-qa:not(.is-compact):not(.is-final-only) tbody td:nth-child(2),
+.imaging-detail-table.imaging-value-table.has-qa:not(.is-compact):not(.is-final-only) thead th:nth-child(3),
+.imaging-detail-table.imaging-value-table.has-qa:not(.is-compact):not(.is-final-only) tbody td:nth-child(3) { width: 15%; }
+.imaging-detail-table.imaging-value-table.has-qa:not(.is-compact):not(.is-final-only) .col-confidence,
+.imaging-detail-table.imaging-value-table.has-qa:not(.is-compact):not(.is-final-only) thead th:nth-child(4),
+.imaging-detail-table.imaging-value-table.has-qa:not(.is-compact):not(.is-final-only) tbody td:nth-child(4) { width: 12%; }
+.imaging-detail-table.imaging-value-table.has-qa:not(.is-compact):not(.is-final-only) .col-gt,
+.imaging-detail-table.imaging-value-table.has-qa:not(.is-compact):not(.is-final-only) th.gt-shade,
+.imaging-detail-table.imaging-value-table.has-qa:not(.is-compact):not(.is-final-only) td.gt-shade { width: 18.5%; }
+.imaging-detail-table.imaging-value-table .col-qa,
+.imaging-detail-table.imaging-value-table th.qa-shade,
+.imaging-detail-table.imaging-value-table td.qa-shade {
+  width: 18.5%;
+  background: #f3f7fc;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+
+/* The client-style table (Field, Algorithm, Confidence, gap, Ground Truth) with the QA column:
+   its 4th column is the gap, so it gets its own widths (2026-11-25, user: the gap was huge). */
+.imaging-detail-table.imaging-value-table.is-final-only.has-qa:not(.is-compact) {
+  max-width: calc(13.5rem + 2 * 12.5rem + 7.128rem + 0.55rem + 4rem + 13rem);
+}
+.imaging-detail-table.imaging-value-table.is-final-only.has-qa:not(.is-compact) .col-field,
+.imaging-detail-table.imaging-value-table.is-final-only.has-qa:not(.is-compact) thead th:nth-child(1),
+.imaging-detail-table.imaging-value-table.is-final-only.has-qa:not(.is-compact) tbody th { width: 20%; }
+.imaging-detail-table.imaging-value-table.is-final-only.has-qa:not(.is-compact) .col-processed,
+.imaging-detail-table.imaging-value-table.is-final-only.has-qa:not(.is-compact) thead th:nth-child(2),
+.imaging-detail-table.imaging-value-table.is-final-only.has-qa:not(.is-compact) tbody td:nth-child(2) { width: 21%; }
+.imaging-detail-table.imaging-value-table.is-final-only.has-qa:not(.is-compact) .col-confidence,
+.imaging-detail-table.imaging-value-table.is-final-only.has-qa:not(.is-compact) thead th:nth-child(3),
+.imaging-detail-table.imaging-value-table.is-final-only.has-qa:not(.is-compact) tbody td:nth-child(3) { width: 14%; }
+.imaging-detail-table.imaging-value-table.is-final-only.has-qa:not(.is-compact) .col-gt,
+.imaging-detail-table.imaging-value-table.is-final-only.has-qa:not(.is-compact) th.gt-shade,
+.imaging-detail-table.imaging-value-table.is-final-only.has-qa:not(.is-compact) td.gt-shade,
+.imaging-detail-table.imaging-value-table.is-final-only.has-qa:not(.is-compact) .col-qa,
+.imaging-detail-table.imaging-value-table.is-final-only.has-qa:not(.is-compact) th.qa-shade,
+.imaging-detail-table.imaging-value-table.is-final-only.has-qa:not(.is-compact) td.qa-shade { width: 22%; }
+/* Its fullscreen pane with QA: Field, Algorithm, Ground Truth, QA Ground Truth. */
+.imaging-detail-table.imaging-value-table.is-final-only.is-compact.has-qa .col-field,
+.imaging-detail-table.imaging-value-table.is-final-only.is-compact.has-qa thead th:nth-child(1),
+.imaging-detail-table.imaging-value-table.is-final-only.is-compact.has-qa tbody th { width: 28%; }
+.imaging-detail-table.imaging-value-table.is-final-only.is-compact.has-qa .col-processed,
+.imaging-detail-table.imaging-value-table.is-final-only.is-compact.has-qa thead th:nth-child(2),
+.imaging-detail-table.imaging-value-table.is-final-only.is-compact.has-qa tbody td:nth-child(2),
+.imaging-detail-table.imaging-value-table.is-final-only.is-compact.has-qa .col-gt,
+.imaging-detail-table.imaging-value-table.is-final-only.is-compact.has-qa thead th:nth-child(3),
+.imaging-detail-table.imaging-value-table.is-final-only.is-compact.has-qa tbody td:nth-child(3),
+.imaging-detail-table.imaging-value-table.is-final-only.is-compact.has-qa .col-qa { width: 24%; }
+
+/* Manual Review: charts that could not be compared (2026-11-25): a warning, the run goes on. */
+.excel-compare-skipped {
+  margin: 0.5rem 0;
+  padding: 0.5rem 0.75rem;
+  border: 1px solid #e8c77a;
+  border-radius: 8px;
+  background: #fff8e6;
+  color: #6b4e00;
+  font-size: 0.82rem;
+}
+.excel-compare-skipped summary { cursor: pointer; font-weight: 600; }
+.excel-compare-skipped ul { margin: 0.4rem 0 0; padding-left: 1.2rem; }
+
+/* Accuracy: the testing user's Client / QA ground truth switch (2026-11-25). */
+.accuracy-truth-toggle { display: inline-flex; align-items: center; gap: 0.4rem; margin-right: 0.6rem; font-size: 0.78rem; }
+.accuracy-truth-label { color: var(--muted); font-weight: 600; }

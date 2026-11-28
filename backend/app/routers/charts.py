@@ -91,6 +91,14 @@ def list_folders(
     run_after: datetime | None = Query(
         None, description="Only charts last run at or after this ISO date-time (with offset)"
     ),
+    pages_min: int | None = Query(None, ge=0, description="Only charts with at least this many pages"),
+    pages_max: int | None = Query(None, ge=0, description="Only charts with at most this many pages"),
+    confidence: list[str] | None = Query(
+        None, description="Repeatable chart confidence level (High / Medium / Low / (Blank))"
+    ),
+    confidence_min: int | None = Query(None, ge=0, le=100, description="Chart confidence at least this %"),
+    confidence_max: int | None = Query(None, ge=0, le=100, description="Chart confidence at most this %"),
+    qa: list[str] | None = Query(None, description="Repeatable QA Ground Truth filter (Yes / No)"),
 ) -> FolderListResponse:
     """Landing list: DB-backed summaries when DATABASE_URL is set; paginated."""
     params = FolderListParams(
@@ -107,6 +115,12 @@ def list_folders(
         reviewed=list(reviewed or []),
         truth=list(truth or []),
         run_after=run_after,
+        pages_min=pages_min,
+        pages_max=pages_max,
+        confidence=list(confidence or []),
+        confidence_min=confidence_min,
+        confidence_max=confidence_max,
+        qa=list(qa or []),
         sort=sort,  # type: ignore[arg-type]
         sort_dir=sort_dir,  # type: ignore[arg-type]
         limit=limit,
@@ -173,6 +187,69 @@ def folders_confidence(
     except Exception as exc:
         logger.warning("chart confidence failed: %s", exc)
         raise HTTPException(status_code=502, detail="Could not load chart confidence") from exc
+
+
+@router.get("/folders/{folder_id}/qa-ground-truth")
+def folder_qa_ground_truth(folder_id: str, settings: Settings = Depends(get_settings)) -> dict:
+    """The chart's QA ground truth by page (qa_ground_truth, loaded through Manual Review), for
+    the chart view's QA Ground Truth column (2026-11-25, user). {"pages": {}} when there is none
+    or no store is configured (Postgres, or Cosmos on DB_BACKEND=cosmos)."""
+    from app.services import qa_ground_truth
+
+    if not store_usable(settings, database_url_usable):
+        return {"pages": {}}
+    return {"pages": qa_ground_truth.chart_pages(settings.database_url, settings.db_schema, folder_id)}
+
+
+@router.get("/qa-ground-truth")
+def all_qa_ground_truth(
+    settings: Settings = Depends(get_settings),
+    user: SignedInUser | None = Depends(current_user),
+) -> dict:
+    """Every chart's QA ground truth by page, for the Accuracy view's QA scoring (2026-11-25,
+    user): {"charts": {chart: {page: {...}}}}. The testing user or an admin only."""
+    from app.services import qa_ground_truth
+
+    if user is None:
+        raise HTTPException(status_code=401, detail="Sign in again to read QA ground truth")
+    if user.username.strip().lower() != qa_ground_truth.QA_USER and user.role != "admin":
+        raise HTTPException(status_code=403, detail="Only the testing user reads QA ground truth")
+    if not store_usable(settings, database_url_usable):
+        return {"charts": {}}
+    return {"charts": qa_ground_truth.all_pages(settings.database_url, settings.db_schema)}
+
+
+@router.put("/folders/{folder_id}/qa-ground-truth/{page_number}")
+def save_folder_qa_ground_truth(
+    folder_id: str,
+    page_number: int,
+    body: dict,
+    settings: Settings = Depends(get_settings),
+    user: SignedInUser | None = Depends(current_user),
+) -> dict:
+    """The testing user's QA ground truth for one page, entered in the chart view (2026-11-25,
+    user). Body {"values": {qa_ground_truth column: value}}; the testing user or an admin only."""
+    from app.services import qa_ground_truth
+
+    if user is None:
+        raise HTTPException(status_code=401, detail="Sign in again to save QA ground truth")
+    if user.username.strip().lower() != qa_ground_truth.QA_USER and user.role != "admin":
+        raise HTTPException(status_code=403, detail="Only the testing user can enter QA ground truth")
+    if not store_usable(settings, database_url_usable):
+        raise HTTPException(status_code=503, detail="No database is configured for QA ground truth")
+    values = body.get("values") if isinstance(body, dict) else None
+    if not isinstance(values, dict):
+        raise HTTPException(status_code=400, detail='Body must be {"values": {...}}')
+    try:
+        page = qa_ground_truth.save_page(
+            settings.database_url, settings.db_schema, folder_id, page_number, values, user.id
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.warning("qa ground truth save failed: %s", exc)
+        raise HTTPException(status_code=502, detail="Could not save QA ground truth") from exc
+    return {"page": page}
 
 
 @router.get("/folders/{folder_id}", response_model=FolderDetail)

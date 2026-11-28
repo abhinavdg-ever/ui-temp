@@ -26,6 +26,8 @@ class FolderSummary(BaseModel):
     run_id: str | None = None
     batch_id: str | None = None
     ground_truth_available: bool = False
+    # 2026-11-25 (user): any qa_ground_truth row (a QA file loaded in Manual Review).
+    qa_ground_truth_available: bool = False
     # Marked Reviewed in History (chart_review): its ground truth is frozen.
     reviewed: bool = False
     reviewed_by: str | None = None
@@ -324,11 +326,23 @@ class ImagingPageResult(BaseModel):
     # Stage 1's measured values' confidences (2026-10-26): orientation, mirrored, tilt,
     # visibility, handwritten_area (ocr_quality_results.quality_detail.confidences).
     measuredConfidences: dict[str, float] | None = None
+    # The page classifier's model / keyword agreement tier, A (both #1) to E (2026-11-24).
+    classificationTier: str | None = None
     # The subtype's own confidence (the deepest named level, conditional on its parent).
     subtypeConfidence: float | None = None
     pageQualityTag: str | None = None
     # The OCR match rate the routing ended on, 0-1 (2026-11-19, user): Rejection Rules.
     ocrMatchRate: float | None = None
+    # Readability (2026-11-28, user; was Visibility): is_readable from the routing (core-pipeline
+    # modules/ocr/readability.py), and why not. None on pages routed before it existed.
+    isReadable: bool | None = None
+    # Readability v2 (2026-11-28): the rule (R0 = blank page, Not Applicable), the 0-1 score, how
+    # sure the Yes / No is, and the review band.
+    readabilityRule: str | None = None
+    readabilityScore: float | None = None
+    readabilityConfidence: float | None = None
+    readabilityReview: bool | None = None
+    readabilityWhy: str | None = None
     pageQualityConfidence: float | None = None
     dosFrom: str | None = None
     dosTo: str | None = None
@@ -562,6 +576,8 @@ class AccuracyChartPayload(BaseModel):
 
 class AccuracyReportResponse(BaseModel):
     charts: list[AccuracyChartPayload] = Field(default_factory=list)
+    # Page Type / Codability confidence curves (services/confidence_calibration.py), feature -> knots.
+    calibration: dict[str, list[list[float]]] = Field(default_factory=dict)
 
 
 class LoginRequest(BaseModel):
