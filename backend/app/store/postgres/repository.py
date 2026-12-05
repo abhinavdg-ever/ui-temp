@@ -90,8 +90,12 @@ _OVERLAY_SQL: dict[str, str] = {
                             """,
     "member": """
                             SELECT p.page_name,
-                                   m.extracted_name, m.extracted_dob, m.extracted_member_id,
-                                   m.confidence, m.page_status,
+                                   -- Extracted (LLM assist) when llm_assist ran (2026-12-05).
+                                   (CASE WHEN /*LLM*/TRUE AND to_jsonb(m) ->> 'llm_method' IS NOT NULL THEN to_jsonb(m) ->> 'llm_name' ELSE m.extracted_name END),
+                                   (CASE WHEN /*LLM*/TRUE AND to_jsonb(m) ->> 'llm_method' IS NOT NULL THEN (to_jsonb(m) ->> 'llm_dob')::date ELSE m.extracted_dob END), m.extracted_member_id,
+                                   (CASE WHEN /*LLM*/TRUE AND to_jsonb(m) ->> 'llm_method' = 'llm'
+                                         THEN (to_jsonb(m) ->> 'llm_confidence')::numeric ELSE m.confidence END),
+                                   m.page_status,
                                    -- NULL until migrations/2026-10-27.sql adds the column.
                                    to_jsonb(m) -> 'other_names'
                             FROM member_extraction_results m
@@ -101,9 +105,12 @@ _OVERLAY_SQL: dict[str, str] = {
                             """,
     "dos": """
                             SELECT p.page_name,
-                                   d.date_of_service_from, d.date_of_service_to,
+                                   -- Extracted (LLM assist) when llm_assist ran (2026-12-05).
+                                   (CASE WHEN /*LLM*/TRUE AND to_jsonb(d) ->> 'llm_method' IS NOT NULL THEN (to_jsonb(d) ->> 'llm_dos_from')::date ELSE d.date_of_service_from END),
+                                   (CASE WHEN /*LLM*/TRUE AND to_jsonb(d) ->> 'llm_method' IS NOT NULL THEN (to_jsonb(d) ->> 'llm_dos_to')::date ELSE d.date_of_service_to END),
                                    d.date_of_service_from_doclevel, d.date_of_service_to_doclevel,
-                                   d.confidence
+                                   (CASE WHEN /*LLM*/TRUE AND to_jsonb(d) ->> 'llm_method' = 'llm'
+                                         THEN (to_jsonb(d) ->> 'llm_confidence')::numeric ELSE d.confidence END)
                             FROM dos_extraction_results d
                             JOIN page_list p ON p.id = d.page_id
                             JOIN chart_list c ON c.id = d.chart_id
@@ -144,11 +151,22 @@ _OVERLAY_SQL: dict[str, str] = {
                                 WHERE c.chart_name = %s
                                 """,
     "provider_signature": """
-                                SELECT p.page_name, s.provider_name, s.signature_present,
-                                       to_jsonb(s) ->> 'provider_credentials',
-                                       to_jsonb(s) -> 'signers',
+                                -- Extracted (LLM assist) when llm_assist ran, unless No LLM (2026-12-05).
+                                SELECT p.page_name,
+                                       (CASE WHEN /*LLM*/TRUE AND to_jsonb(s) ->> 'llm_method' IS NOT NULL
+                                             THEN to_jsonb(s) ->> 'llm_provider_name' ELSE s.provider_name END),
+                                       (CASE WHEN /*LLM*/TRUE AND to_jsonb(s) ->> 'llm_method' IS NOT NULL
+                                             THEN (to_jsonb(s) ->> 'llm_signature_present')::boolean ELSE s.signature_present END),
+                                       (CASE WHEN /*LLM*/TRUE AND to_jsonb(s) ->> 'llm_method' IS NOT NULL
+                                             THEN to_jsonb(s) ->> 'llm_provider_credentials' ELSE to_jsonb(s) ->> 'provider_credentials' END),
+                                       (CASE WHEN /*LLM*/TRUE AND to_jsonb(s) ->> 'llm_method' = 'llm'
+                                             AND to_jsonb(s) ->> 'llm_provider_name' IS DISTINCT FROM s.provider_name
+                                             THEN jsonb_build_array(jsonb_build_object('name', to_jsonb(s) ->> 'llm_provider_name',
+                                                  'credentials', to_jsonb(s) ->> 'llm_provider_credentials'))
+                                             ELSE to_jsonb(s) -> 'signers' END),
                                        to_jsonb(s) ->> 'provider_version',
-                                       s.confidence
+                                       (CASE WHEN /*LLM*/TRUE AND to_jsonb(s) ->> 'llm_method' = 'llm'
+                                             THEN (to_jsonb(s) ->> 'llm_confidence')::numeric ELSE s.confidence END)
                                 FROM provider_signature_results s
                                 JOIN page_list p ON p.id = s.page_id
                                 JOIN chart_list c ON c.id = s.chart_id
@@ -273,6 +291,12 @@ class PostgresFolderRepository(BlobPageImages, FolderRepository):
     def _fetch_parallel(self, queries: dict[str, tuple[str, tuple]]) -> dict[str, list[tuple]]:
         """Run independent queries at the same time, each on its own pooled connection:
         name -> rows. Any failure raises (after the others finish)."""
+
+        # Extracted: LLM or No LLM is this request's (a context variable the worker threads do
+        # not see), so the statements are settled here (2026-12-05).
+        from app.services import extracted_mode
+
+        queries = {name: (extracted_mode.sql(sql), params) for name, (sql, params) in queries.items()}
 
         def fetch(item: tuple[str, tuple[str, tuple]]) -> tuple[str, list[tuple]]:
             name, (sql, params) = item
