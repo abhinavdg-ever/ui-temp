@@ -121,9 +121,11 @@ _OVERLAY_SQL: dict[str, str] = {
                             WHERE c.chart_name = %s
                             """,
     "page_classification": """
-                            SELECT p.page_name, pc.page_subtype,
-                                   pc.classification_category, pc.confidence,
-                                   to_jsonb(pc) ->> 'page_type',
+                            SELECT p.page_name, (CASE WHEN /*LLM*/TRUE AND to_jsonb(pc) ->> 'llm_method' = 'llm' THEN to_jsonb(pc) ->> 'llm_page_subtype' ELSE pc.page_subtype END),
+                                   (CASE WHEN /*LLM*/TRUE AND to_jsonb(pc) ->> 'llm_method' = 'llm' THEN to_jsonb(pc) ->> 'llm_classification_category' ELSE pc.classification_category END),
+                                   (CASE WHEN /*LLM*/TRUE AND to_jsonb(pc) ->> 'llm_method' = 'llm'
+                                         THEN (to_jsonb(pc) ->> 'llm_confidence')::numeric ELSE pc.confidence END),
+                                   (CASE WHEN /*LLM*/TRUE AND to_jsonb(pc) ->> 'llm_method' = 'llm' THEN to_jsonb(pc) ->> 'llm_page_type' ELSE pc.page_type END),
                                    to_jsonb(pc) -> 'axes' ->> 'specialty',
                                    to_jsonb(pc) -> 'axes' ->> 'specialty_confidence',
                                    to_jsonb(pc) -> 'axes'
@@ -163,13 +165,17 @@ _OVERLAY_SQL: dict[str, str] = {
                                              THEN (to_jsonb(s) ->> 'llm_signature_present')::boolean ELSE s.signature_present END),
                                        (CASE WHEN /*LLM*/TRUE AND to_jsonb(s) ->> 'llm_method' IS NOT NULL
                                              THEN to_jsonb(s) ->> 'llm_provider_credentials' ELSE to_jsonb(s) ->> 'provider_credentials' END),
-                                       (CASE WHEN /*LLM*/TRUE AND to_jsonb(s) ->> 'llm_method' = 'llm'
+                                       (CASE WHEN /*LLM*/TRUE AND to_jsonb(s) ->> 'llm_method' IN ('llm', 'non_codable')
+                                             AND to_jsonb(s) ->> 'llm_provider_name' IS DISTINCT FROM s.provider_name
+                                             AND to_jsonb(s) ->> 'llm_provider_name' IS NULL
+                                             THEN '[]'::jsonb
+                                             WHEN /*LLM*/TRUE AND to_jsonb(s) ->> 'llm_method' = 'llm'
                                              AND to_jsonb(s) ->> 'llm_provider_name' IS DISTINCT FROM s.provider_name
                                              THEN jsonb_build_array(jsonb_build_object('name', to_jsonb(s) ->> 'llm_provider_name',
                                                   'credentials', to_jsonb(s) ->> 'llm_provider_credentials'))
                                              ELSE to_jsonb(s) -> 'signers' END),
                                        to_jsonb(s) ->> 'provider_version',
-                                       (CASE WHEN /*LLM*/TRUE AND to_jsonb(s) ->> 'llm_method' = 'llm'
+                                       (CASE WHEN /*LLM*/TRUE AND to_jsonb(s) ->> 'llm_method' IN ('llm', 'non_codable')
                                              THEN (to_jsonb(s) ->> 'llm_confidence')::numeric ELSE s.confidence END)
                                 FROM provider_signature_results s
                                 JOIN page_list p ON p.id = s.page_id
