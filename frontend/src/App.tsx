@@ -13,7 +13,7 @@ import UserProfileMenu from "./UserProfileMenu";
 import { fetchDbBackendInfo, getAppConfig, loadCalibration, type AppConfig, type OutputMode } from "./api";
 import { readDbChoice, readsFrom, storeLabel, writeDbChoice, type DbBackendInfo, type DbStore } from "./dbBackend";
 import { readExtractedMode, writeExtractedMode } from "./extractedMode";
-import { ClientViewContext, isClientCopy, scoreFinalOnly, scoringMode, setScoreFinalOnly, setScoringAdmin, setScoringModeChoice } from "./clientView";
+import { ClientViewContext, isClientCopy, setScoreFinalOnly, setScoringAdmin } from "./clientView";
 import { clearSession, initialsOf, readSession, writeSession, type Session } from "./session";
 
 
@@ -227,15 +227,6 @@ export default function App() {
             onOpenUsers={isAdmin ? () => guardedNavigate({ view: "users" }) : undefined}
             onOpenSearch={isAdmin ? () => guardedNavigate({ view: "search" }) : undefined}
             onOpenReviewLog={() => guardedNavigate({ view: "review-log" })}
-            scoringMode={scoringMode()}
-            onChangeScoringMode={
-              isAdmin && !isClientCopy()
-                ? (mode) => {
-                    setScoringModeChoice(mode);
-                    setScoring((n) => n + 1);
-                  }
-                : undefined
-            }
             dbStore={dbStore}
             dbStores={isAdmin ? dbInfo?.available ?? [] : []}
             onChangeDbStore={
@@ -250,10 +241,14 @@ export default function App() {
                 : undefined
             }
             extractedMode={readExtractedMode()}
-            onChangeExtractedMode={(mode) => {
-              writeExtractedMode(mode);
-              setScoring((n) => n + 1); // the views reload with the other Extracted values
-            }}
+            onChangeExtractedMode={
+              isAdmin && !isClientCopy() && !appConfig?.client_view
+                ? (mode) => {
+                    writeExtractedMode(mode);
+                    setScoring((n) => n + 1); // the views reload with the other Extracted values
+                  }
+                : undefined
+            }
             onLogout={handleLogout}
           />
         </div>
@@ -320,7 +315,7 @@ export default function App() {
             chartHref={(folderId, page) => pathFor({ view: "folder", folderId, mode: "imaging", page })}
           />
         ) : (
-          <ClientViewContext.Provider value={Boolean(appConfig?.client_view) || scoreFinalOnly()}>
+          <ClientViewContext.Provider value={Boolean(appConfig?.client_view) || isClientCopy()}>
           <FolderViewer
             key={route.folderId}
             folderId={route.folderId}
