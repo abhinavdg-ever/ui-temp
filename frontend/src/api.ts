@@ -1,10 +1,10 @@
 import { dbChoiceHeader, type DbBackendInfo } from "./dbBackend";
+import { deploymentHeaders, type DeploymentInfo } from "./deployment";
 import { chartViewIsClient, finalSourceHeader } from "./clientView";
 import { showArchivedHeader } from "./tagArchive";
 import { clientLlm } from "./finalView";
 import { groundTruthQuery, readGroundTruthSource } from "./groundTruthSource";
 import { readSession, type Session } from "./session";
-import { setCalibration, type Calibration } from "./confidenceLevel";
 
 export type OcrRunStatus =
   | "QUEUED"
@@ -537,6 +537,11 @@ export function fetchDbBackendInfo(): Promise<DbBackendInfo> {
   return api("/api/db-backend");
 }
 
+/** The deployment versions with output on Cosmos (deployment.ts); enabled false on Postgres. */
+export function fetchDeployments(): Promise<DeploymentInfo> {
+  return api("/api/deployments");
+}
+
 async function api<T>(path: string, init?: RequestInit): Promise<T> {
   // Every request carries the signed-in user, so a ground-truth save records who made it.
   const token = readSession()?.token;
@@ -551,6 +556,8 @@ async function api<T>(path: string, init?: RequestInit): Promise<T> {
       ...finalSourceHeader(),
       // An admin's Show archived (2026-12-16): charts with an archived tag are listed again.
       ...showArchivedHeader(),
+      // 2026-12-27 (user): which deployment's output to read on Cosmos (latest unless chosen).
+      ...deploymentHeaders(),
       ...init?.headers,
     },
   });
@@ -797,7 +804,7 @@ export function errorDetail(err: unknown, fallback: string): string {
 export async function login(username: string, password: string): Promise<Session> {
   const res = await fetch("/api/auth/login", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", ...deploymentHeaders() },
     body: JSON.stringify({ username, password }),
   });
   if (!res.ok) {
@@ -943,11 +950,7 @@ export function getAllQaGroundTruth(): Promise<{ charts: Record<string, Record<s
 export function getAccuracyReport(fresh = false): Promise<{ charts: AccuracyChartPayload[] }> {
   const query = groundTruthQuery();
   const refresh = fresh ? `${query ? "&" : "?"}refresh=true` : "";
-  return api<{ charts: AccuracyChartPayload[]; calibration?: Calibration }>(`/api/accuracy${query}${refresh}`).then((report) => {
-    // 2026-11-24: the Page Type / Codability curves, set before any chart is scored.
-    setCalibration(report.calibration);
-    return report;
-  }).then((report) => ({
+  return api<{ charts: AccuracyChartPayload[] }>(`/api/accuracy${query}${refresh}`).then((report) => ({
     ...report,
     charts: report.charts.map((chart) =>
       chart.document ? { ...chart, document: withDuplicateValues(chart.document) } : chart,
@@ -955,24 +958,6 @@ export function getAccuracyReport(fresh = false): Promise<{ charts: AccuracyChar
   }));
 }
 
-
-/** The Page Type / Codability confidence curves (confidenceLevel.ts), loaded once at start. */
-export function loadCalibration(): Promise<void> {
-  return api<{ features: Calibration }>("/api/accuracy/calibration")
-    .then((body) => setCalibration(body.features))
-    .catch(() => undefined);
-}
-
-/** An admin stores fitted curves; an empty knots list clears a feature (raw values again). */
-export function saveCalibration(features: Record<string, { knots: number[][]; pages: number }>): Promise<Calibration> {
-  return api<{ features: Calibration }>("/api/accuracy/calibration", {
-    method: "PUT",
-    body: JSON.stringify({ features }),
-  }).then((body) => {
-    setCalibration(body.features);
-    return body.features;
-  });
-}
 
 /** Fired on window after a ground-truth save succeeds (detail: the folder id), so the
  * "Last Updated By" banner reloads. */
@@ -1256,7 +1241,9 @@ async function errorText(res: Response): Promise<string> {
 
 /** Multipart, so not api(): that helper sends JSON. */
 export async function compareManualReview(input: ManualReviewInput): Promise<ManualReviewResult> {
-  const res = await fetch("/api/excel-compare", { method: "POST", body: manualReviewForm(input) });
+  const res = await fetch("/api/excel-compare", {
+    method: "POST", body: manualReviewForm(input), headers: deploymentHeaders(),
+  });
   if (!res.ok) throw new Error(await errorText(res));
   return res.json() as Promise<ManualReviewResult>;
 }
@@ -1311,6 +1298,7 @@ export async function streamManualReview(
   const res = await fetch("/api/excel-compare/stream", {
     method: "POST",
     body: manualReviewForm(input),
+    headers: deploymentHeaders(),
     signal,
   });
   if (!res.ok || !res.body) throw new Error(await errorText(res));
@@ -1340,6 +1328,7 @@ export async function downloadManualReviewReport(input: ManualReviewInput, repor
   const res = await fetch("/api/excel-compare/report", {
     method: "POST",
     body: downloadForm(input, reportId),
+    headers: deploymentHeaders(),
   });
   if (!res.ok) throw new Error(await errorText(res));
   return res.blob();
@@ -1350,6 +1339,7 @@ export async function downloadManualReviewSummary(input: ManualReviewInput, repo
   const res = await fetch("/api/excel-compare/summary", {
     method: "POST",
     body: downloadForm(input, reportId),
+    headers: deploymentHeaders(),
   });
   if (!res.ok) throw new Error(await errorText(res));
   return res.blob();
@@ -1363,7 +1353,7 @@ export async function downloadXlsx(
 ): Promise<Blob> {
   const res = await fetch("/api/accuracy/xlsx", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", ...deploymentHeaders() },
     body: JSON.stringify({ sheets }),
     signal: options.signal,
   });

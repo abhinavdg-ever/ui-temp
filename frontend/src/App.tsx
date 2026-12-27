@@ -12,7 +12,8 @@ import ReviewLogView from "./ReviewLogView";
 import LoginPage from "./LoginPage";
 import UserProfileMenu from "./UserProfileMenu";
 import { readShowArchived, writeShowArchived } from "./tagArchive";
-import { fetchDbBackendInfo, getAppConfig, loadCalibration, type AppConfig, type OutputMode } from "./api";
+import { readDeploymentChoice, writeDeploymentChoice, type DeploymentChoice } from "./deployment";
+import { fetchDbBackendInfo, fetchDeployments, getAppConfig, type AppConfig, type OutputMode } from "./api";
 import { readDbChoice, readsFrom, storeLabel, writeDbChoice, type DbBackendInfo, type DbStore } from "./dbBackend";
 import { ClientViewContext, currentAccuracyBasis, isClientCopy, setScoreFinalOnly, setScoringAdmin } from "./clientView";
 import { clearSession, initialsOf, readSession, writeSession, type Session } from "./session";
@@ -137,6 +138,15 @@ export default function App() {
       setShowArchived(false);
     }
   }, [isAdmin]);
+  // 2026-12-27 (user): Cosmos deployment versions, for every user; latest by default.
+  const [deploymentChoice, setDeploymentChoice] = useState<DeploymentChoice>(readDeploymentChoice);
+  const [deployments, setDeployments] = useState<string[]>([]);
+  useEffect(() => {
+    if (!session) return;
+    fetchDeployments()
+      .then((info) => setDeployments(info.enabled ? info.versions : []))
+      .catch(() => setDeployments([]));
+  }, [session, dbChoice]);
   const dbStore: DbStore = dbChoice ?? readsFrom(dbInfo?.configured);
   const onOtherStore = Boolean(dbInfo && dbChoice && dbChoice !== readsFrom(dbInfo.configured));
   const leaveGuard = useRef<((run: () => void) => void) | null>(null);
@@ -160,9 +170,8 @@ export default function App() {
 
   useEffect(() => {
     let cancelled = false;
-    // The Page Type / Codability confidence curves load with the config, so the first scoring has them.
-    Promise.all([getAppConfig(), loadCalibration()])
-      .then(([cfg]) => {
+    getAppConfig()
+      .then((cfg) => {
         if (cancelled) return;
         setScoreFinalOnly(Boolean(cfg.client_view));
         if (cfg.client_view) {
@@ -264,6 +273,13 @@ export default function App() {
                   }
                 : undefined
             }
+            deployments={deployments}
+            deploymentChoice={deploymentChoice}
+            onChangeDeployment={(choice) => {
+              writeDeploymentChoice(choice);
+              setDeploymentChoice(choice);
+              setScoring((n) => n + 1); // the views reload with that deployment's output
+            }}
             dbStore={dbStore}
             dbStores={isAdmin ? dbInfo?.available ?? [] : []}
             onChangeDbStore={
