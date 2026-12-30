@@ -144,6 +144,38 @@ export type ExtractionFieldRow = {
   ground_truth: string;
 };
 
+/** One LLM question about a page: its answer, whether it agrees with Final, its reason and why it was asked. */
+export type LlmCall = {
+  metric: string;
+  status: string;
+  answer: string;
+  agrees: boolean | null;
+  confidence: number | null;
+  reason: string;
+  why: string;
+  model: string;
+};
+
+/** One key/value hit the extraction considered (admins' debug list, 2026-12-29). */
+export type ExtractionCandidate = {
+  text: string;
+  key: string;
+  region: string;
+  sentence: string;
+  score: number | null;
+  model_score: number | null;
+  accepted: boolean;
+  selected: boolean;
+  source: string;
+};
+
+export type ExtractionCandidateField = {
+  id: string;
+  label: string;
+  total: number;
+  candidates: ExtractionCandidate[];
+};
+
 export type ExtractionReviewResponse = {
   folder_id: string;
   available: boolean;
@@ -151,6 +183,8 @@ export type ExtractionReviewResponse = {
   page_file: string;
   fields: ExtractionFieldRow[];
   section_headers: OcrSectionHeader[];
+  /** Admins only (empty otherwise): each key/value field's top 5 candidates with scores. */
+  candidates?: ExtractionCandidateField[];
 };
 
 /** Every page's extraction review for a chart, by page file name. */
@@ -254,6 +288,20 @@ export type ImagingPageResult = {
   documentLabel?: string | null;
   /** new_document | continue | unknown */
   continuityDecidedBy?: string | null;
+  /** 2026-12-30: the Break Before decision (new_document | continue), its score, confidence and signals. */
+  continuityRelation?: string | null;
+  continuityEvidence?: string | null;
+  continuityScore?: number | null;
+  /** 2026-12-30: the page classification decision (page_classification.axes), for the Debug tab. */
+  pageTypeDebug?: {
+    decidedBy?: string | null; how?: string | null; leaf?: string | null; confidence?: number | null;
+    tier?: string | null; modelSource?: string | null; titleL1?: string | null; rule?: string | null;
+    deciding?: string | string[] | null;
+    modelTop?: { path: string; score: number | null }[]; keywordTop?: { path: string; score: number | null }[];
+    hits?: Record<string, string[]>;
+  } | null;
+  continuityConfidence?: number | null;
+  noteEndReason?: string | null;
   /** Final values (imaging_final). Inside a document, its first page's. */
   finalPageType?: string | null;
   /** Codable | Non-Codable | Discharge — follows finalPageType. */
@@ -279,6 +327,8 @@ export type ImagingPageResult = {
   hasFinalLlm?: boolean | null;
   /** 2026-12-13: Final (LLM)'s member match (Yes / No); No when the LLM found a second patient. */
   finalMemberMatch?: string | null;
+  /** The Debug tab's LLM calls (admins, 2026-12-29): per metric, from imaging_final_llm.llm_detail. */
+  llmCalls?: LlmCall[] | null;
   finalLlm?: {
     pageType?: string | null;
     codeable?: string | null;
@@ -317,6 +367,7 @@ export type ImagingPageResult = {
   /** The Final values below the review line. */
   reviewFields?: string[] | null;
   blankJunkConfidence?: number | null;
+  blankJunkWhy?: string | null;
   encounterConfidence?: number | null;
   sequenceConfidence?: number | null;
   /** null = not classified yet → UI shows NA; else "Yes (Blank)" | "Yes (Junk)" | "No" */
@@ -540,6 +591,19 @@ export function fetchDbBackendInfo(): Promise<DbBackendInfo> {
 /** The deployment versions with output on Cosmos (deployment.ts); enabled false when the store keeps none. */
 export function fetchDeployments(): Promise<DeploymentInfo> {
   return api("/api/deployments");
+}
+
+/** 2026-12-30 (user: "I have to signout and sign in to see the KV results"): is the stored sign-in still accepted?
+ * False only on a 401 (expired, or the backend restarted without AUTH_SECRET); a network error is not a sign-out. */
+export async function sessionStillValid(): Promise<boolean> {
+  const token = readSession()?.token;
+  if (!token) return false;
+  try {
+    const res = await fetch("/api/auth/me", { headers: { Authorization: `Bearer ${token}` } });
+    return res.status !== 401;
+  } catch {
+    return true;
+  }
 }
 
 async function api<T>(path: string, init?: RequestInit): Promise<T> {
@@ -843,7 +907,12 @@ export function listFolders(params?: FolderListParams): Promise<FolderListRespon
   for (const s of params?.cluster ?? []) sp.append("cluster", s);
   for (const s of params?.reviewed ?? []) sp.append("reviewed", s);
   for (const s of params?.truth ?? []) sp.append("truth", s);
-  if (params?.run_after) sp.set("run_after", params.run_after);
+  // 2026-12-30 (user): the Last Run At calendar gives "from|until" (either side may be empty; no until = till now).
+  if (params?.run_after) {
+    const [from, until] = params.run_after.split("|");
+    if (from) sp.set("run_after", from);
+    if (until) sp.set("run_before", until);
+  }
   if (params?.pages_min != null) sp.set("pages_min", String(params.pages_min));
   if (params?.pages_max != null) sp.set("pages_max", String(params.pages_max));
   for (const s of params?.confidence ?? []) sp.append("confidence", s);

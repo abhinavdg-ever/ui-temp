@@ -91,6 +91,9 @@ def list_folders(
     run_after: datetime | None = Query(
         None, description="Only charts last run at or after this ISO date-time (with offset)"
     ),
+    run_before: datetime | None = Query(
+        None, description="Only charts last run at or before this ISO date-time (with offset); none = till now"
+    ),
     pages_min: int | None = Query(None, ge=0, description="Only charts with at least this many pages"),
     pages_max: int | None = Query(None, ge=0, description="Only charts with at most this many pages"),
     confidence: list[str] | None = Query(
@@ -117,6 +120,7 @@ def list_folders(
         reviewed=list(reviewed or []),
         truth=list(truth or []),
         run_after=run_after,
+        run_before=run_before,
         pages_min=pages_min,
         pages_max=pages_max,
         confidence=list(confidence or []),
@@ -434,13 +438,16 @@ def get_folder_ocr(
 def get_folder_extraction_pages(
     folder_id: str,
     settings: Settings = Depends(get_settings),
+    user: SignedInUser | None = Depends(current_user),
 ) -> ExtractionPagesResponse:
     """Every page's extraction review in one response, so the Additional tab (Section
     Headers, Page Numbers) is ready on every page as soon as the chart opens. Same sources
     as /extraction: additional_page_details."""
     if not store_usable(settings, database_url_usable):
         return ExtractionPagesResponse(folder_id=folder_id, available=False)
-    return load_extraction_pages_from_db(settings.database_url, settings.db_schema, folder_id)
+    # 2026-12-29 (user): each field's top candidates with scores, for admins only.
+    admin = getattr(user, "role", None) == "admin"
+    return load_extraction_pages_from_db(settings.database_url, settings.db_schema, folder_id, with_candidates=admin)
 
 
 @router.get("/folders/{folder_id}/extraction", response_model=ExtractionReviewResponse)
@@ -448,14 +455,16 @@ def get_folder_extraction(
     folder_id: str,
     page: str = Query(..., description="Image file name of the page being reviewed."),
     settings: Settings = Depends(get_settings),
+    user: SignedInUser | None = Depends(current_user),
 ) -> ExtractionReviewResponse:
     """Selected key/value extraction for one page. Processed equals extracted.
 
     Read from the database (additional_page_details): Page Number and Section Headers."""
     if not store_usable(settings, database_url_usable):
         return ExtractionReviewResponse(folder_id=folder_id, available=False)
+    admin = getattr(user, "role", None) == "admin"
     return load_extraction_review_from_db(
-        settings.database_url, settings.db_schema, folder_id, page
+        settings.database_url, settings.db_schema, folder_id, page, with_candidates=admin
     )
 
 
